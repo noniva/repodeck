@@ -52,6 +52,13 @@ pub enum TextKey {
     WordWrap,
     DisplaySettings,
     Paste,
+    Files,
+    ChatHistory,
+    SearchHistory,
+    NoChatHistory,
+    HistoryOpenBadge,
+    HistoryFilterAll,
+    RefreshHistory,
 }
 
 pub fn tr(locale: Locale, key: TextKey) -> &'static str {
@@ -172,6 +179,20 @@ pub fn tr(locale: Locale, key: TextKey) -> &'static str {
         (Locale::Th, TextKey::DisplaySettings) => "ตั้งค่าการแสดงผล",
         (Locale::En, TextKey::Paste) => "Paste",
         (Locale::Th, TextKey::Paste) => "วาง",
+        (Locale::En, TextKey::Files) => "Files",
+        (Locale::Th, TextKey::Files) => "ไฟล์",
+        (Locale::En, TextKey::ChatHistory) => "Chat History",
+        (Locale::Th, TextKey::ChatHistory) => "ประวัติแชท",
+        (Locale::En, TextKey::SearchHistory) => "Search chats...",
+        (Locale::Th, TextKey::SearchHistory) => "ค้นหาประวัติแชท...",
+        (Locale::En, TextKey::NoChatHistory) => "No chat history for this project.",
+        (Locale::Th, TextKey::NoChatHistory) => "ยังไม่มีประวัติแชทสำหรับโปรเจกต์นี้",
+        (Locale::En, TextKey::HistoryOpenBadge) => "Open",
+        (Locale::Th, TextKey::HistoryOpenBadge) => "เปิดอยู่",
+        (Locale::En, TextKey::HistoryFilterAll) => "All",
+        (Locale::Th, TextKey::HistoryFilterAll) => "ทั้งหมด",
+        (Locale::En, TextKey::RefreshHistory) => "Refresh history",
+        (Locale::Th, TextKey::RefreshHistory) => "รีเฟรชประวัติแชท",
     }
 }
 
@@ -199,6 +220,13 @@ mod tests {
                 TextKey::WordWrap,
                 TextKey::DisplaySettings,
                 TextKey::Paste,
+                TextKey::Files,
+                TextKey::ChatHistory,
+                TextKey::SearchHistory,
+                TextKey::NoChatHistory,
+                TextKey::HistoryOpenBadge,
+                TextKey::HistoryFilterAll,
+                TextKey::RefreshHistory,
             ] {
                 assert!(!tr(locale, key).trim().is_empty());
             }

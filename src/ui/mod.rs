@@ -1,5 +1,6 @@
 pub mod dock_icon;
 pub mod explorer_pane;
+pub mod history_pane;
 pub mod i18n;
 pub mod icons;
 pub mod sidebar;
@@ -7,6 +8,7 @@ pub mod theme;
 pub mod workbench;
 
 use crate::explorer::{file_mtime, load_preview, save_file, PreviewContent};
+use crate::history::{compact_tab_title, load_project_chat_history, ChatHistoryEntry};
 use crate::media::{
     extract_video_frame, load_color_image, load_icon_thumbnail, MediaPlayer, ModelViewerState,
 };
@@ -20,6 +22,7 @@ use crate::state::{
 use crate::terminal::{DockStatus, TerminalManager};
 use crate::ui::dock_icon::apply_dock_status;
 use crate::ui::explorer_pane::{remap_path, ExplorerAction, ExplorerState};
+use crate::ui::history_pane::{show_history_pane, HistoryAction};
 use crate::ui::i18n::{tr, TextKey};
 use crate::ui::icons::{draw_brand_logo, Icon};
 use crate::ui::sidebar::{show_sidebar, ProjectMetaView, SidebarAction};
@@ -46,6 +49,7 @@ const GIT_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 enum SideTab {
     Projects,
     Files,
+    History,
 }
 
 pub struct RepoDeckApp {
@@ -59,6 +63,12 @@ pub struct RepoDeckApp {
     project_metas: HashMap<i64, ProjectMetaView>,
     git_rx: Option<mpsc::Receiver<(i64, Option<GitBadge>)>>,
     last_git_refresh: Instant,
+    history_search: String,
+    history_agent_filter: Option<String>,
+    history_entries: Vec<ChatHistoryEntry>,
+    history_project_id: Option<i64>,
+    history_rx: Option<mpsc::Receiver<(i64, Vec<ChatHistoryEntry>)>>,
+    history_loading: bool,
     explorer: ExplorerState,
     preview_path: Option<PathBuf>,
     preview: Option<PreviewContent>,
@@ -127,6 +137,12 @@ impl RepoDeckApp {
             project_metas: HashMap::new(),
             git_rx: None,
             last_git_refresh: Instant::now(),
+            history_search: String::new(),
+            history_agent_filter: None,
+            history_entries: Vec::new(),
+            history_project_id: None,
+            history_rx: None,
+            history_loading: false,
             explorer,
             preview_path: None,
             preview: None,
@@ -639,6 +655,107 @@ impl RepoDeckApp {
         self.persist_session();
     }
 
+    fn trigger_history_refresh(&mut self, ctx: egui::Context) {
+        let Some(proj) = self.selected_project().cloned() else {
+            self.history_entries.clear();
+            self.history_project_id = None;
+            self.history_rx = None;
+            self.history_loading = false;
+            return;
+        };
+        let pid = proj.id;
+        let path = proj.path;
+        self.history_project_id = Some(pid);
+        self.history_loading = true;
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let entries = load_project_chat_history(&path);
+            let _ = tx.send((pid, entries));
+            ctx.request_repaint();
+        });
+        self.history_rx = Some(rx);
+    }
+
+    fn poll_history_rx(&mut self) {
+        let Some(rx) = &self.history_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok((pid, entries)) => {
+                self.history_rx = None;
+                self.history_loading = false;
+                if self.selected_id == Some(pid) {
+                    self.history_entries = entries;
+                }
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.history_rx = None;
+                self.history_loading = false;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    fn open_history_session(&mut self, entry: ChatHistoryEntry, ctx: &egui::Context) {
+        let Some(proj) = self.selected_project().cloned() else {
+            return;
+        };
+        if !proj.path.exists() {
+            return;
+        }
+        let existing = self
+            .terminals
+            .sessions
+            .iter()
+            .find(|s| {
+                s.project_id == proj.id
+                    && s.agent_id == entry.agent_id
+                    && s.external_session_id.as_deref() == Some(entry.session_id.as_str())
+            })
+            .map(|s| (s.id, s.alive));
+        if let Some((sid, true)) = existing {
+            self.focused_terminal = Some(sid);
+            self.docked_preview_active = false;
+            if let Some(sess) = self.terminals.get_mut(sid) {
+                sess.has_unread_output = false;
+            }
+            self.persist_session();
+            return;
+        }
+        if let Some((sid, false)) = existing {
+            self.close_terminal(sid);
+        }
+        self.pending_terminals.retain(|t| {
+            !(t.project_id == proj.id
+                && t.agent_id == entry.agent_id
+                && t.session_id.as_deref() == Some(entry.session_id.as_str()))
+        });
+        match self.terminals.spawn_session_with_resume(
+            proj.id,
+            &proj.name,
+            &proj.path,
+            &entry.agent_id,
+            true,
+            Some(&entry.session_id),
+            Some(ctx.clone()),
+        ) {
+            Ok(sid) => {
+                if !entry.title.trim().is_empty() {
+                    if let Some(sess) = self.terminals.get_mut(sid) {
+                        sess.custom_title = Some(compact_tab_title(&entry.title));
+                    }
+                }
+                self.focused_terminal = Some(sid);
+                self.docked_preview_active = false;
+                self.status_note = None;
+                self.persist_session();
+            }
+            Err(err) => {
+                self.status_note = Some(err.to_string());
+            }
+        }
+    }
+
     fn poll_background(&mut self, ctx: &egui::Context) {
         self.terminals.poll_all();
         let dock_status = self.terminals.dock_status(Instant::now());
@@ -647,6 +764,7 @@ impl RepoDeckApp {
             apply_dock_status(dock_status);
         }
         self.poll_video_frame(ctx);
+        self.poll_history_rx();
         if drain_git_rx(&mut self.git_rx, &mut self.git_badges) {
             self.last_git_refresh = Instant::now();
         }
@@ -1079,7 +1197,16 @@ impl eframe::App for RepoDeckApp {
                                     Icon::Layers,
                                     tr(self.settings.locale, TextKey::Projects),
                                 ),
-                                (SideTab::Files, Icon::FolderOpen, "Files"),
+                                (
+                                    SideTab::Files,
+                                    Icon::FolderOpen,
+                                    tr(self.settings.locale, TextKey::Files),
+                                ),
+                                (
+                                    SideTab::History,
+                                    Icon::History,
+                                    tr(self.settings.locale, TextKey::ChatHistory),
+                                ),
                             ] {
                                 let active = self.active_side_tab == tab;
                                 let (rect, resp) = ui.allocate_exact_size(
@@ -1113,6 +1240,9 @@ impl eframe::App for RepoDeckApp {
                                 );
                                 if resp.on_hover_text(tip).clicked() {
                                     self.active_side_tab = tab;
+                                    if tab == SideTab::History {
+                                        self.trigger_history_refresh(ctx.clone());
+                                    }
                                 }
                                 ui.add_space(4.0);
                             }
@@ -1171,6 +1301,12 @@ impl eframe::App for RepoDeckApp {
                                                 let _ = self.store.record_project_open(id);
                                                 if let Ok(list) = self.store.list_projects() {
                                                     self.projects = list;
+                                                }
+                                                self.history_entries.clear();
+                                                self.history_project_id = None;
+                                                self.history_agent_filter = None;
+                                                if self.active_side_tab == SideTab::History {
+                                                    self.trigger_history_refresh(ctx.clone());
                                                 }
                                             }
                                             let root = self
@@ -1319,6 +1455,59 @@ impl eframe::App for RepoDeckApp {
                                         }
                                         ExplorerAction::Error(msg) => {
                                             self.status_note = Some(msg);
+                                        }
+                                    }
+                                }
+                            }
+                            SideTab::History => {
+                                if self.selected_id != self.history_project_id
+                                    && !self.history_loading
+                                {
+                                    self.trigger_history_refresh(ctx.clone());
+                                }
+                                let proj_name = self.selected_project().map(|p| p.name.clone());
+                                let open_sessions: HashSet<(String, String)> = self
+                                    .terminals
+                                    .sessions
+                                    .iter()
+                                    .filter(|s| {
+                                        s.alive && Some(s.project_id) == self.selected_id
+                                    })
+                                    .filter_map(|s| {
+                                        s.external_session_id
+                                            .as_ref()
+                                            .map(|sid| (s.agent_id.clone(), sid.clone()))
+                                    })
+                                    .collect();
+                                let focused_session = self
+                                    .focused_terminal
+                                    .and_then(|fid| self.terminals.get(fid))
+                                    .filter(|s| {
+                                        s.alive && Some(s.project_id) == self.selected_id
+                                    })
+                                    .and_then(|s| {
+                                        s.external_session_id
+                                            .as_deref()
+                                            .map(|sid| (s.agent_id.as_str(), sid))
+                                    });
+                                let action = show_history_pane(
+                                    ui,
+                                    self.settings.locale,
+                                    proj_name.as_deref(),
+                                    &mut self.history_search,
+                                    &mut self.history_agent_filter,
+                                    &self.history_entries,
+                                    self.history_loading,
+                                    &open_sessions,
+                                    focused_session,
+                                );
+                                if let Some(act) = action {
+                                    match act {
+                                        HistoryAction::Refresh => {
+                                            self.trigger_history_refresh(ctx.clone());
+                                        }
+                                        HistoryAction::Open(entry) => {
+                                            self.open_history_session(entry, &ctx);
                                         }
                                     }
                                 }

@@ -42,6 +42,7 @@ pub enum Icon {
     LayoutReset,
     Plus,
     MoreVertical,
+    History,
 }
 
 pub fn draw_brand_logo(ui: &mut Ui, size: f32) {
@@ -457,6 +458,25 @@ pub fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, color: Color32) {
             p.line_segment([pt(0.5, 0.52), pt(0.5, 0.9)], s);
             p.line_segment([pt(0.5, 0.52), pt(0.14, 0.32)], s);
             p.line_segment([pt(0.5, 0.52), pt(0.86, 0.32)], s);
+        }
+        Icon::History => {
+            // Lucide History: counterclockwise arc + top-left arrowhead + clock hands.
+            let rad = 0.36;
+            let start = (-150.0_f32).to_radians();
+            let end = 140.0_f32.to_radians();
+            let steps = 18;
+            let arc: Vec<_> = (0..=steps)
+                .map(|i| {
+                    let t = start + (end - start) * (i as f32 / steps as f32);
+                    pt(0.5 + rad * t.cos(), 0.5 + rad * t.sin())
+                })
+                .collect();
+            let tip = arc[0];
+            p.add(Shape::line(arc, s));
+            p.line_segment([pt(0.16, 0.16), tip], s);
+            p.line_segment([pt(0.36, 0.32), tip], s);
+            p.line_segment([pt(0.5, 0.5), pt(0.5, 0.3)], s);
+            p.line_segment([pt(0.5, 0.5), pt(0.66, 0.58)], s);
         }
     }
 }

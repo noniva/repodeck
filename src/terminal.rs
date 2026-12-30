@@ -337,7 +337,7 @@ fn generate_uuid_v4() -> String {
     )
 }
 
-fn is_safe_session_id(id: &str) -> bool {
+pub(crate) fn is_safe_session_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && id
@@ -527,6 +527,7 @@ fn build_shell_command(
     let valid_sid = explicit_session_id.filter(|s| is_safe_session_id(s));
     let primary_args: Vec<String> = match (is_resume, valid_sid, agent_id) {
         (true, Some(sid), "agy" | "claude") => vec!["--resume".into(), sid.into()],
+        (true, Some(sid), "opencode") => vec!["--session".into(), sid.into()],
         (false, Some(sid), "claude") => vec!["--session-id".into(), sid.into()],
         (true, _, _) => resume_args.iter().map(|s| (*s).to_string()).collect(),
         _ => Vec::new(),
@@ -1243,6 +1244,20 @@ mod tests {
         assert!(
             fresh_claude.contains(&format!("--session-id {sid}")),
             "expected --session-id for fresh claude: {fresh_claude}"
+        );
+
+        let opencode = resolve_agent("opencode");
+        let resumed_opencode = argv_str(build_shell_command(
+            cwd,
+            opencode.id,
+            opencode.command,
+            opencode.resume_args,
+            Some("ses_abc123"),
+            true,
+        ));
+        assert!(
+            resumed_opencode.contains("--session ses_abc123"),
+            "expected --session for opencode resume: {resumed_opencode}"
         );
 
         let fresh_agy = argv_str(build_shell_command(
