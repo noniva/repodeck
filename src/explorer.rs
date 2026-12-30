@@ -40,6 +40,10 @@ pub enum PreviewContent {
         size: u64,
         ext: String,
     },
+    Pdf {
+        path: PathBuf,
+        size: u64,
+    },
     Binary {
         size: u64,
     },
@@ -431,6 +435,12 @@ pub fn load_preview(path: &Path) -> PreviewContent {
                 ext,
             };
         }
+        "pdf" => {
+            return PreviewContent::Pdf {
+                path: path.to_path_buf(),
+                size,
+            };
+        }
         _ => {}
     }
     if size > MAX_PREVIEW_BYTES {
@@ -499,6 +509,10 @@ mod tests {
         let bin = dir.path().join("blob.bin");
         std::fs::write(&bin, [0u8, 159, 146, 150]).unwrap();
         assert!(matches!(load_preview(&bin), PreviewContent::Binary { .. }));
+
+        let pdf = dir.path().join("doc.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4\n%\x00\x01").unwrap();
+        assert!(matches!(load_preview(&pdf), PreviewContent::Pdf { .. }));
 
         let big = dir.path().join("big.txt");
         std::fs::write(&big, vec![b'a'; (MAX_PREVIEW_BYTES + 10) as usize]).unwrap();

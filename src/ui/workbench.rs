@@ -1,5 +1,5 @@
 use crate::explorer::PreviewContent;
-use crate::media::{format_time, open_with_system, MediaPlayer, ModelViewerState};
+use crate::media::{format_time, open_with_system, MediaPlayer, ModelViewerState, PdfViewState};
 use crate::state::Locale;
 use crate::terminal::TerminalManager;
 use crate::ui::i18n::{tr, TextKey};
@@ -39,6 +39,7 @@ pub struct WorkbenchBehavior<'a> {
     pub volume_changed: bool,
     pub request_video_frame: bool,
     pub model_viewer: &'a mut ModelViewerState,
+    pub pdf_viewer: &'a mut PdfViewState,
     pub terminals: &'a mut TerminalManager,
     pub focused_terminal: &'a mut Option<u64>,
     pub request_preview_reload: bool,
@@ -744,6 +745,9 @@ impl<'a> WorkbenchBehavior<'a> {
                         PreviewContent::Model3d { path, size, ext } => {
                             self.show_model_viewer(ui, path, *size, ext);
                         }
+                        PreviewContent::Pdf { path, size } => {
+                            self.show_pdf_preview(ui, path, *size);
+                        }
                         PreviewContent::Binary { size } => {
                             ui.label(
                                 RichText::new(format!(
@@ -778,6 +782,123 @@ impl<'a> WorkbenchBehavior<'a> {
                             ui.label(RichText::new(err).color(STATUS_ROSE));
                         }
                     });
+            });
+    }
+
+    fn show_pdf_preview(&mut self, ui: &mut Ui, path: &std::path::Path, size: u64) {
+        let size_label = if size >= 1_048_576 {
+            format!("{:.2} MB", size as f64 / 1_048_576.0)
+        } else {
+            format!("{:.1} KB", size as f64 / 1024.0)
+        };
+        let page = self.pdf_viewer.page.max(1);
+        let page_count = self.pdf_viewer.page_count;
+
+        egui::Frame::NONE
+            .fill(BG_ELEVATED)
+            .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.set_max_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let can_prev = page > 1;
+                    let prev_col = if can_prev { INK_PRIMARY } else { INK_MUTED };
+                    if icon_button(ui, Icon::ChevronLeft, 12.0, prev_col, "Previous page")
+                        .clicked()
+                        && can_prev
+                    {
+                        self.pdf_viewer.requested_page = Some(page - 1);
+                    }
+                    let page_text = if page_count > 0 {
+                        format!("{page} / {page_count}")
+                    } else {
+                        "...".to_string()
+                    };
+                    ui.label(
+                        RichText::new(page_text)
+                            .font(FontId::monospace(11.0))
+                            .color(INK_PRIMARY),
+                    );
+                    let can_next = page_count > 0 && page < page_count;
+                    let next_col = if can_next { INK_PRIMARY } else { INK_MUTED };
+                    if icon_button(ui, Icon::ChevronRight, 12.0, next_col, "Next page").clicked()
+                        && can_next
+                    {
+                        self.pdf_viewer.requested_page = Some(page + 1);
+                    }
+
+                    ui.separator();
+
+                    if ui.small_button("-").clicked() {
+                        self.pdf_viewer.zoom = (self.pdf_viewer.zoom - 0.25).clamp(0.5, 2.5);
+                    }
+                    let zoom_lbl = format!("{:.0}%", self.pdf_viewer.zoom * 100.0);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                RichText::new(zoom_lbl)
+                                    .font(FontId::monospace(10.5))
+                                    .color(INK_SECONDARY),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        self.pdf_viewer.zoom = 1.0;
+                    }
+                    if ui.small_button("+").clicked() {
+                        self.pdf_viewer.zoom = (self.pdf_viewer.zoom + 0.25).clamp(0.5, 2.5);
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(tr(self.locale, TextKey::OpenFile)).clicked() {
+                            open_with_system(path);
+                        }
+                        ui.label(
+                            RichText::new(size_label)
+                                .font(FontId::monospace(10.5))
+                                .color(INK_MUTED),
+                        );
+                    });
+                });
+            });
+
+        ui.add_space(8.0);
+
+        let avail = ui.available_size();
+        egui::ScrollArea::both()
+            .id_salt("pdf_preview_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if let Some(tex) = self.preview_texture {
+                    let ts = tex.size_vec2();
+                    let target_w = ((avail.x - 24.0).max(160.0)) * self.pdf_viewer.zoom;
+                    let scale = target_w / ts.x.max(1.0);
+                    let draw_size = ts * scale;
+                    ui.vertical_centered(|ui| {
+                        egui::Frame::NONE
+                            .stroke(Stroke::new(1.0, BORDER_HAIRLINE))
+                            .corner_radius(CornerRadius::same(4))
+                            .show(ui, |ui| {
+                                ui.image((tex.id(), draw_size));
+                            });
+                    });
+                } else if let Some(err) = self.preview_media_error {
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(err).color(STATUS_ROSE));
+                        ui.add_space(8.0);
+                        if ui.button(tr(self.locale, TextKey::OpenFile)).clicked() {
+                            open_with_system(path);
+                        }
+                    });
+                } else {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(24.0);
+                        ui.spinner();
+                    });
+                }
             });
     }
 

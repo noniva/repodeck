@@ -10,7 +10,8 @@ pub mod workbench;
 use crate::explorer::{file_mtime, load_preview, save_file, PreviewContent};
 use crate::history::{compact_tab_title, load_project_chat_history, ChatHistoryEntry};
 use crate::media::{
-    extract_video_frame, load_color_image, load_icon_thumbnail, MediaPlayer, ModelViewerState,
+    extract_video_frame, load_color_image, load_icon_thumbnail, render_pdf_page, MediaPlayer,
+    ModelViewerState, PdfPageRender, PdfViewState,
 };
 use crate::projects::{
     load_project_switcher_meta, scan_workspace, spawn_git_refresh, GitBadge, ProjectIcon,
@@ -83,6 +84,7 @@ pub struct RepoDeckApp {
     preview_media_error: Option<String>,
     media_player: MediaPlayer,
     model_viewer: ModelViewerState,
+    pdf_viewer: PdfViewState,
     terminals: TerminalManager,
     focused_terminal: Option<u64>,
     pending_terminals: Vec<SavedTerminal>,
@@ -91,6 +93,7 @@ pub struct RepoDeckApp {
     dragging_tab: Option<u64>,
     last_scrolled_tab: Option<u64>,
     video_frame_rx: Option<std::sync::mpsc::Receiver<VideoFrameResult>>,
+    pdf_frame_rx: Option<std::sync::mpsc::Receiver<PdfFrameResult>>,
     armed_action: Option<ArmedAction>,
     v_press_state: PasteKeyState,
     tile_tree: Tree<Pane>,
@@ -157,6 +160,7 @@ impl RepoDeckApp {
             preview_media_error: None,
             media_player: MediaPlayer::default(),
             model_viewer: ModelViewerState::default(),
+            pdf_viewer: PdfViewState::default(),
             terminals: TerminalManager::default(),
             focused_terminal: None,
             pending_terminals: Vec::new(),
@@ -165,6 +169,7 @@ impl RepoDeckApp {
             dragging_tab: None,
             last_scrolled_tab: None,
             video_frame_rx: None,
+            pdf_frame_rx: None,
             armed_action: None,
             v_press_state: PasteKeyState::default(),
             tile_tree,
@@ -317,6 +322,13 @@ impl RepoDeckApp {
                 self.editor_buffer.clear();
                 self.model_viewer.path = None;
             }
+            PreviewContent::Pdf { path, .. } => {
+                self.media_player.stop();
+                self.editing_preview = false;
+                self.editor_buffer.clear();
+                self.pdf_viewer = PdfViewState::default();
+                self.refresh_pdf_texture(path, 1, ctx);
+            }
             _ => {
                 self.media_player.stop();
                 self.editing_preview = false;
@@ -350,6 +362,8 @@ impl RepoDeckApp {
         self.preview_mtime = None;
         self.preview_texture = None;
         self.preview_media_error = None;
+        self.pdf_viewer = PdfViewState::default();
+        self.pdf_frame_rx = None;
         self.editing_preview = false;
         self.editor_buffer.clear();
         self.editor_dirty = false;
@@ -435,6 +449,53 @@ impl RepoDeckApp {
             self.clear_preview_state();
             self.set_selected_project_preview(None);
             self.persist_session();
+        }
+    }
+
+    fn refresh_pdf_texture(&mut self, path: &std::path::Path, page: usize, ctx: &egui::Context) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = path.to_path_buf();
+        let ctx = ctx.clone();
+        self.pdf_viewer.page = page;
+        self.preview_media_error = None;
+        std::thread::spawn(move || {
+            let res = render_pdf_page(&path, page, 1400);
+            let _ = tx.send((path, page, res));
+            ctx.request_repaint();
+        });
+        self.pdf_frame_rx = Some(rx);
+    }
+
+    fn poll_pdf_frame(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.pdf_frame_rx else {
+            return;
+        };
+        let Ok((path, _req_page, res)) = rx.try_recv() else {
+            return;
+        };
+        self.pdf_frame_rx = None;
+        if self.preview_path.as_deref() != Some(path.as_path()) {
+            return;
+        }
+        match res {
+            Ok(rendered) => {
+                self.pdf_viewer.page = rendered.page;
+                self.pdf_viewer.page_count = rendered.page_count;
+                if let Some(tex) = &mut self.preview_texture {
+                    tex.set(rendered.image, egui::TextureOptions::LINEAR);
+                } else {
+                    self.preview_texture = Some(ctx.load_texture(
+                        "repodeck_pdf_page",
+                        rendered.image,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+                self.preview_media_error = None;
+            }
+            Err(err) => {
+                self.preview_texture = None;
+                self.preview_media_error = Some(err);
+            }
         }
     }
 
@@ -764,6 +825,7 @@ impl RepoDeckApp {
             apply_dock_status(dock_status);
         }
         self.poll_video_frame(ctx);
+        self.poll_pdf_frame(ctx);
         self.poll_history_rx();
         if drain_git_rx(&mut self.git_rx, &mut self.git_badges) {
             self.last_git_refresh = Instant::now();
@@ -1785,6 +1847,7 @@ impl eframe::App for RepoDeckApp {
                                 volume_changed: false,
                                 request_video_frame: false,
                                 model_viewer: &mut self.model_viewer,
+                                pdf_viewer: &mut self.pdf_viewer,
                                 terminals: &mut self.terminals,
                                 focused_terminal: &mut self.focused_terminal,
                                 request_preview_reload: false,
@@ -1806,6 +1869,7 @@ impl eframe::App for RepoDeckApp {
                             out.close_preview_tab = behavior.close_preview_tab;
                             out.volume_changed |= behavior.volume_changed;
                             out.request_video_frame |= behavior.request_video_frame;
+                            out.request_pdf_page = self.pdf_viewer.requested_page.take();
                         });
                     paint_gloss_overlay(
                         ui.painter(),
@@ -1871,6 +1935,11 @@ impl eframe::App for RepoDeckApp {
                 self.refresh_video_texture(&path, pos, &ctx);
             }
         }
+        if let Some(page) = out.request_pdf_page {
+            if let Some(path) = self.preview_path.clone() {
+                self.refresh_pdf_texture(&path, page, &ctx);
+            }
+        }
         for sid in out.closed_from_panel {
             self.close_terminal(sid);
         }
@@ -1910,6 +1979,7 @@ impl eframe::App for RepoDeckApp {
 }
 
 type VideoFrameResult = (PathBuf, Result<egui::ColorImage, String>);
+type PdfFrameResult = (PathBuf, usize, Result<PdfPageRender, String>);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ArmedAction {
@@ -1983,6 +2053,7 @@ struct WorkbenchOutcome {
     close_preview_tab: Option<PathBuf>,
     volume_changed: bool,
     request_video_frame: bool,
+    request_pdf_page: Option<usize>,
     toggle_terminal_expand: bool,
 }
 
@@ -2773,6 +2844,7 @@ impl RepoDeckApp {
                         volume_changed: false,
                         request_video_frame: false,
                         model_viewer: &mut self.model_viewer,
+                        pdf_viewer: &mut self.pdf_viewer,
                         terminals: &mut self.terminals,
                         focused_terminal: &mut self.focused_terminal,
                         request_preview_reload: false,
@@ -2794,6 +2866,7 @@ impl RepoDeckApp {
                     out.close_preview_tab = behavior.close_preview_tab;
                     out.volume_changed |= behavior.volume_changed;
                     out.request_video_frame |= behavior.request_video_frame;
+                    out.request_pdf_page = self.pdf_viewer.requested_page.take();
                 } else if let Some(sid) = self.focused_terminal {
                     egui::Frame::NONE
                         .inner_margin(egui::Margin::symmetric(12, 10))
@@ -2814,6 +2887,7 @@ impl RepoDeckApp {
                                 volume_changed: false,
                                 request_video_frame: false,
                                 model_viewer: &mut self.model_viewer,
+                                pdf_viewer: &mut self.pdf_viewer,
                                 terminals: &mut self.terminals,
                                 focused_terminal: &mut self.focused_terminal,
                                 request_preview_reload: false,

@@ -802,6 +802,295 @@ pub fn reveal_in_file_manager(path: &Path) {
     }
 }
 
+pub struct PdfPageRender {
+    pub image: ColorImage,
+    pub page: usize,
+    pub page_count: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct PdfViewState {
+    pub page: usize,
+    pub page_count: usize,
+    pub zoom: f32,
+    pub requested_page: Option<usize>,
+}
+
+impl Default for PdfViewState {
+    fn default() -> Self {
+        Self {
+            page: 1,
+            page_count: 0,
+            zoom: 1.0,
+            requested_page: None,
+        }
+    }
+}
+
+pub fn render_pdf_page(
+    path: &Path,
+    page: usize,
+    max_width_px: u32,
+) -> Result<PdfPageRender, String> {
+    check_media_size(path)?;
+    render_pdf_page_impl(path, page, max_width_px)
+}
+
+#[cfg(target_os = "macos")]
+fn render_pdf_page_impl(
+    path: &Path,
+    page: usize,
+    max_width_px: u32,
+) -> Result<PdfPageRender, String> {
+    use std::ffi::c_void;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGSize {
+        width: f64,
+        height: f64,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGRect {
+        origin: CGPoint,
+        size: CGSize,
+    }
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct CGAffineTransform {
+        a: f64,
+        b: f64,
+        c: f64,
+        d: f64,
+        tx: f64,
+        ty: f64,
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFURLCreateFromFileSystemRepresentation(
+            allocator: *const c_void,
+            buffer: *const u8,
+            buf_len: isize,
+            is_directory: bool,
+        ) -> *mut c_void;
+        fn CFRelease(cf: *mut c_void);
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGPDFDocumentCreateWithURL(url: *mut c_void) -> *mut c_void;
+        fn CGPDFDocumentRelease(doc: *mut c_void);
+        fn CGPDFDocumentIsEncrypted(doc: *mut c_void) -> bool;
+        fn CGPDFDocumentIsUnlocked(doc: *mut c_void) -> bool;
+        fn CGPDFDocumentGetNumberOfPages(doc: *mut c_void) -> usize;
+        fn CGPDFDocumentGetPage(doc: *mut c_void, page_number: usize) -> *mut c_void;
+        fn CGPDFPageGetBoxRect(page: *mut c_void, box_type: i32) -> CGRect;
+        fn CGPDFPageGetRotationAngle(page: *mut c_void) -> i32;
+        fn CGPDFPageGetDrawingTransform(
+            page: *mut c_void,
+            box_type: i32,
+            rect: CGRect,
+            rotate: i32,
+            preserve_aspect_ratio: bool,
+        ) -> CGAffineTransform;
+        fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
+        fn CGColorSpaceRelease(space: *mut c_void);
+        fn CGBitmapContextCreate(
+            data: *mut u8,
+            width: usize,
+            height: usize,
+            bits_per_component: usize,
+            bytes_per_row: usize,
+            space: *mut c_void,
+            bitmap_info: u32,
+        ) -> *mut c_void;
+        fn CGContextRelease(ctx: *mut c_void);
+        fn CGContextSetRGBFillColor(ctx: *mut c_void, r: f64, g: f64, b: f64, a: f64);
+        fn CGContextFillRect(ctx: *mut c_void, rect: CGRect);
+        fn CGContextSetInterpolationQuality(ctx: *mut c_void, quality: i32);
+        fn CGContextConcatCTM(ctx: *mut c_void, transform: CGAffineTransform);
+        fn CGContextDrawPDFPage(ctx: *mut c_void, page: *mut c_void);
+    }
+
+    struct ReleaseGuard(*mut c_void, unsafe extern "C" fn(*mut c_void));
+    impl Drop for ReleaseGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { (self.1)(self.0) };
+            }
+        }
+    }
+
+    const K_CGPDF_CROP_BOX: i32 = 1;
+    const K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST: u32 = 1;
+    const K_CG_INTERPOLATION_HIGH: i32 = 3;
+
+    let raw_path = path.as_os_str().as_bytes();
+    unsafe {
+        let url = CFURLCreateFromFileSystemRepresentation(
+            std::ptr::null(),
+            raw_path.as_ptr(),
+            raw_path.len() as isize,
+            false,
+        );
+        if url.is_null() {
+            return Err("Failed to create file URL for PDF".to_string());
+        }
+        let _url_guard = ReleaseGuard(url, CFRelease);
+
+        let doc = CGPDFDocumentCreateWithURL(url);
+        if doc.is_null() {
+            return Err("Failed to open PDF document".to_string());
+        }
+        let _doc_guard = ReleaseGuard(doc, CGPDFDocumentRelease);
+
+        if CGPDFDocumentIsEncrypted(doc) && !CGPDFDocumentIsUnlocked(doc) {
+            return Err("PDF is password-protected".to_string());
+        }
+
+        let page_count = CGPDFDocumentGetNumberOfPages(doc);
+        if page_count == 0 {
+            return Err("PDF has no pages".to_string());
+        }
+
+        let page_idx = page.clamp(1, page_count);
+        let cg_page = CGPDFDocumentGetPage(doc, page_idx);
+        if cg_page.is_null() {
+            return Err(format!("Failed to load PDF page {page_idx}"));
+        }
+
+        let crop = CGPDFPageGetBoxRect(cg_page, K_CGPDF_CROP_BOX);
+        let rot = CGPDFPageGetRotationAngle(cg_page);
+        let (src_w, src_h) = if rot.rem_euclid(180) != 0 {
+            (crop.size.height.abs(), crop.size.width.abs())
+        } else {
+            (crop.size.width.abs(), crop.size.height.abs())
+        };
+        if src_w <= 0.0 || src_h <= 0.0 || !src_w.is_finite() || !src_h.is_finite() {
+            return Err("PDF page has invalid dimensions".to_string());
+        }
+
+        let target_w_cap = max_width_px.clamp(256, 2400) as f64;
+        let max_dim = 2400.0_f64;
+        let scale = (target_w_cap / src_w).min(max_dim / src_h);
+        let w = (src_w * scale).round().clamp(1.0, max_dim) as usize;
+        let h = (src_h * scale).round().clamp(1.0, max_dim) as usize;
+
+        let mut rgba = vec![0u8; w * h * 4];
+        let cs = CGColorSpaceCreateDeviceRGB();
+        if cs.is_null() {
+            return Err("Failed to create RGB color space".to_string());
+        }
+        let _cs_guard = ReleaseGuard(cs, CGColorSpaceRelease);
+
+        let ctx = CGBitmapContextCreate(
+            rgba.as_mut_ptr(),
+            w,
+            h,
+            8,
+            w * 4,
+            cs,
+            K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST,
+        );
+        if ctx.is_null() {
+            return Err("Failed to create PDF bitmap context".to_string());
+        }
+        let _ctx_guard = ReleaseGuard(ctx, CGContextRelease);
+
+        let target_rect = CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: w as f64,
+                height: h as f64,
+            },
+        };
+        CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
+        CGContextFillRect(ctx, target_rect);
+        CGContextSetInterpolationQuality(ctx, K_CG_INTERPOLATION_HIGH);
+        let transform =
+            CGPDFPageGetDrawingTransform(cg_page, K_CGPDF_CROP_BOX, target_rect, 0, true);
+        CGContextConcatCTM(ctx, transform);
+        CGContextDrawPDFPage(ctx, cg_page);
+
+        Ok(PdfPageRender {
+            image: ColorImage::from_rgba_unmultiplied([w, h], &rgba),
+            page: page_idx,
+            page_count,
+        })
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn render_pdf_page_impl(
+    path: &Path,
+    page: usize,
+    _max_width_px: u32,
+) -> Result<PdfPageRender, String> {
+    let page_count = Command::new(resolve_tool("pdfinfo"))
+        .arg(path)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .find_map(|l| l.strip_prefix("Pages:").and_then(|v| v.trim().parse().ok()))
+        })
+        .unwrap_or(1usize)
+        .max(1);
+    let page_idx = page.clamp(1, page_count);
+    let page_str = page_idx.to_string();
+
+    if let Ok(out) = Command::new(resolve_tool("pdftoppm"))
+        .args(["-png", "-r", "150", "-f", &page_str, "-l", &page_str, "-singlefile"])
+        .arg(path)
+        .output()
+    {
+        if out.status.success() && !out.stdout.is_empty() {
+            return Ok(PdfPageRender {
+                image: decode_color_image(&out.stdout)?,
+                page: page_idx,
+                page_count,
+            });
+        }
+    }
+
+    if let Ok(out) = Command::new(resolve_tool("gs"))
+        .args([
+            "-q",
+            "-dSAFER",
+            "-dBATCH",
+            "-dNOPAUSE",
+            "-sDEVICE=png16m",
+            "-r150",
+            &format!("-dFirstPage={page_idx}"),
+            &format!("-dLastPage={page_idx}"),
+            "-sOutputFile=-",
+        ])
+        .arg(path)
+        .output()
+    {
+        if out.status.success() && !out.stdout.is_empty() {
+            return Ok(PdfPageRender {
+                image: decode_color_image(&out.stdout)?,
+                page: page_idx,
+                page_count,
+            });
+        }
+    }
+
+    Err("PDF preview requires pdftoppm or gs on this platform".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -856,5 +1145,54 @@ f 1/1 2/2 3/3 4/4
         assert_eq!(scaled_even_size(1920, 1080, 720), (720, 404));
         assert_eq!(scaled_even_size(321, 181, 720), (320, 180));
         assert!(extract_video_frame(&mp4, 0.2).is_ok());
+    }
+
+    #[test]
+    fn renders_multipage_pdf_pages_and_clamps_bounds() {
+        let objects = [
+            "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+            "2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n",
+            "3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 5 0 R >>\nendobj\n",
+            "4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 200] /Contents 6 0 R >>\nendobj\n",
+            "5 0 obj\n<< /Length 26 >>\nstream\n1 0 0 rg 10 10 80 80 re f\nendstream\nendobj\n",
+            "6 0 obj\n<< /Length 26 >>\nstream\n0 0 1 rg 10 10 80 80 re f\nendstream\nendobj\n",
+        ];
+        let mut pdf = Vec::from(b"%PDF-1.4\n".as_slice());
+        let mut offsets = Vec::with_capacity(objects.len());
+        for obj in objects {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(obj.as_bytes());
+        }
+        let xref_pos = pdf.len();
+        pdf.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+        for off in offsets {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+                objects.len() + 1
+            )
+            .as_bytes(),
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.pdf");
+        std::fs::write(&path, &pdf).unwrap();
+
+        let p1 = render_pdf_page(&path, 1, 800).expect("render page 1");
+        assert_eq!(p1.page_count, 2);
+        assert_eq!(p1.page, 1);
+        assert!(p1.image.size[0] > 0 && p1.image.size[1] > 0);
+        assert!(p1.image.size[0] > p1.image.size[1]);
+
+        let p2 = render_pdf_page(&path, 2, 800).expect("render page 2");
+        assert_eq!(p2.page_count, 2);
+        assert_eq!(p2.page, 2);
+        assert!(p2.image.size[1] > p2.image.size[0]);
+
+        let clamped = render_pdf_page(&path, 99, 800).expect("render clamped page");
+        assert_eq!(clamped.page_count, 2);
+        assert_eq!(clamped.page, 2);
     }
 }
