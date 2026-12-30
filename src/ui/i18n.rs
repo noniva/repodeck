@@ -59,6 +59,7 @@ pub enum TextKey {
     HistoryOpenBadge,
     HistoryFilterAll,
     RefreshHistory,
+    CopyPath,
 }
 
 pub fn tr(locale: Locale, key: TextKey) -> &'static str {
@@ -193,6 +194,8 @@ pub fn tr(locale: Locale, key: TextKey) -> &'static str {
         (Locale::Th, TextKey::HistoryFilterAll) => "ทั้งหมด",
         (Locale::En, TextKey::RefreshHistory) => "Refresh history",
         (Locale::Th, TextKey::RefreshHistory) => "รีเฟรชประวัติแชท",
+        (Locale::En, TextKey::CopyPath) => "Copy path",
+        (Locale::Th, TextKey::CopyPath) => "คัดลอก path",
     }
 }
 
@@ -227,6 +230,7 @@ mod tests {
                 TextKey::HistoryOpenBadge,
                 TextKey::HistoryFilterAll,
                 TextKey::RefreshHistory,
+                TextKey::CopyPath,
             ] {
                 assert!(!tr(locale, key).trim().is_empty());
             }

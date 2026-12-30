@@ -233,11 +233,19 @@ fn project_row(
     light_animations: GlowAnimationMode,
 ) -> Option<SidebarAction> {
     let mut action = None;
+    let mut consumed_click = false;
+    let mut dragging_card = false;
     let is_selected = selected_id == Some(p.id);
     let exists = p.path.exists();
     let live_terms = terminals.count_live_for_project(p.id);
     let run_state = terminals.project_run_state(p.id, Instant::now());
     let now_t = ui.input(|i| i.time);
+    let copied_id = ui.make_persistent_id(("project_path_copied", p.id));
+    let copied_at = ui.data(|d| d.get_temp::<f64>(copied_id).unwrap_or(-10.0));
+    let copied_flash = (0.0..1.2).contains(&(now_t - copied_at));
+    if copied_flash {
+        ui.ctx().request_repaint_after(Duration::from_millis(100));
+    }
     let state_id = ui.make_persistent_id(("project_run_anim", p.id));
     let (prev_state, done_flash_start) = ui
         .data(|d| d.get_temp::<(ProjectRunState, f64)>(state_id))
@@ -345,6 +353,26 @@ fn project_row(
                     {
                         action = Some(SidebarAction::Remove(p.id));
                     }
+                    let copy_color = if copied_flash {
+                        ACCENT_CYAN
+                    } else if was_hovered {
+                        INK_PRIMARY
+                    } else {
+                        Color32::from_rgb(0x6e, 0x76, 0x8b)
+                    };
+                    if icon_button(
+                        ui,
+                        Icon::Copy,
+                        10.0,
+                        copy_color,
+                        tr(locale, TextKey::CopyPath),
+                    )
+                    .clicked()
+                    {
+                        ui.ctx().copy_text(p.path.to_string_lossy().into_owned());
+                        ui.data_mut(|d| d.insert_temp(copied_id, now_t));
+                        consumed_click = true;
+                    }
 
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
@@ -413,31 +441,45 @@ fn project_row(
                             ui.add(
                                 egui::Label::new(title_text)
                                     .truncate()
-                                    .sense(egui::Sense::click()),
+                                    .sense(egui::Sense::click_and_drag()),
                             )
                         } else {
                             ui.add(
                                 egui::Label::new(title_text)
                                     .truncate()
-                                    .sense(egui::Sense::click()),
+                                    .sense(egui::Sense::click_and_drag()),
                             )
                         };
                         let hover_tip = match meta_view.and_then(|mv| mv.meta.note.as_deref()) {
                             Some(note) => format!("{title}\n{note}"),
                             None => title.to_string(),
                         };
-                        if title_resp.on_hover_text(hover_tip).clicked() {
+                        let title_resp = title_resp.on_hover_text(hover_tip);
+                        if title_resp.clicked() {
                             clicked_title = true;
+                        }
+                        if title_resp.dragged() {
+                            title_resp.dnd_set_drag_payload(p.path.clone());
+                            dragging_card = true;
+                        }
+                        let rem = ui.available_size();
+                        if rem.x > 1.0 && rem.y > 1.0 {
+                            let (_, gap_resp) =
+                                ui.allocate_exact_size(rem, egui::Sense::drag());
+                            if gap_resp.dragged() {
+                                gap_resp.dnd_set_drag_payload(p.path.clone());
+                                dragging_card = true;
+                            }
                         }
                     });
                 },
             );
-            if clicked_title && action.is_none() {
+            if clicked_title && action.is_none() && !dragging_card {
                 action = Some(SidebarAction::Select(p.id));
             }
 
             let meta_w = ui.available_width();
-            ui.allocate_ui_with_layout(
+            let meta_row = ui.allocate_ui_with_layout(
                 egui::vec2(meta_w, 16.0),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
@@ -603,7 +645,46 @@ fn project_row(
                     }
                 },
             );
+            if exists {
+                let meta_drag = ui.interact(
+                    meta_row.response.rect,
+                    ui.make_persistent_id(("project_card_drag", p.id)),
+                    egui::Sense::drag(),
+                );
+                if meta_drag.dragged() {
+                    meta_drag.dnd_set_drag_payload(p.path.clone());
+                    dragging_card = true;
+                }
+            }
         });
+
+    if dragging_card {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
+            let drag_layer = ui.ctx().layer_painter(egui::LayerId::new(
+                egui::Order::Tooltip,
+                ui.make_persistent_id("project_drag_pill"),
+            ));
+            let label = p.name.clone();
+            let galley = drag_layer.layout_no_wrap(label, font_semibold(11.0), INK_PRIMARY);
+            let pill_rect = egui::Rect::from_min_size(
+                pos + egui::vec2(12.0, 10.0),
+                galley.size() + egui::vec2(16.0, 8.0),
+            );
+            drag_layer.rect(
+                pill_rect,
+                CornerRadius::same(6),
+                Color32::from_rgba_unmultiplied(18, 22, 32, 235),
+                Stroke::new(1.0, ACCENT_CYAN),
+                egui::StrokeKind::Inside,
+            );
+            drag_layer.galley(
+                pill_rect.min + egui::vec2(8.0, 4.0),
+                galley,
+                INK_PRIMARY,
+            );
+        }
+    }
 
     if is_selected {
         ui.painter().rect_stroke(
@@ -649,7 +730,12 @@ fn project_row(
         ProjectRunState::None => {}
     }
     let is_hovered = ui.rect_contains_pointer(inner.response.rect);
-    if action.is_none() && is_hovered && ui.input(|i| i.pointer.primary_clicked()) {
+    if !consumed_click
+        && !dragging_card
+        && action.is_none()
+        && is_hovered
+        && ui.input(|i| i.pointer.primary_clicked())
+    {
         action = Some(SidebarAction::Select(p.id));
     }
     ui.data_mut(|d| d.insert_temp(inner_id, is_hovered));
@@ -970,6 +1056,128 @@ mod tests {
             measured_width <= 125.0,
             "sidebar expanded beyond narrow panel width: {measured_width}"
         );
+    }
+
+    #[test]
+    fn project_card_copy_path_and_drag_to_terminal_payload() {
+        let ctx = egui::Context::default();
+        crate::ui::theme::apply_theme_and_fonts(&ctx);
+        let mut search = String::new();
+        let target_path = std::env::temp_dir();
+        let projects = vec![ProjectRecord {
+            id: 42,
+            name: "DragMe".into(),
+            path: target_path.clone(),
+            pinned: false,
+            default_agent: None,
+            created_at: 0,
+            open_count: 0,
+            last_opened_at: 0,
+            last_preview_path: None,
+        }];
+        let git_badges = HashMap::new();
+        let empty_metas = HashMap::new();
+        let terminals = TerminalManager::default();
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+
+        let mut run = |events: Vec<egui::Event>| {
+            let mut action = None;
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Panel::left("sidebar_zone")
+                        .exact_size(240.0)
+                        .frame(
+                            egui::Frame::NONE
+                                .fill(BG_CANVAS)
+                                .inner_margin(egui::Margin::same(10)),
+                        )
+                        .show(ui, |ui| {
+                            ui.set_max_width(ui.available_width());
+                            action = show_sidebar(
+                                ui,
+                                Locale::En,
+                                &mut search,
+                                &projects,
+                                Some(42),
+                                &git_badges,
+                                &empty_metas,
+                                &terminals,
+                                GlowAnimationMode::Off,
+                            );
+                        });
+                },
+            );
+            (action, out)
+        };
+
+        // Warmup layout pass.
+        let _ = run(vec![]);
+
+        // Scan the Copy Path icon (3rd icon from right edge of the 240px sidebar).
+        let mut copied: Option<String> = None;
+        let mut copy_action_was_none = false;
+        for y in (95..145).step_by(4) {
+            let p = egui::pos2(240.0 - 10.0 - 10.0 - 44.0, y as f32);
+            let (act, out) = run(vec![
+                egui::Event::PointerMoved(p),
+                egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            for cmd in out.platform_output.commands {
+                if let egui::OutputCommand::CopyText(txt) = cmd {
+                    copied = Some(txt);
+                    copy_action_was_none = act.is_none();
+                }
+            }
+            if copied.is_some() {
+                break;
+            }
+        }
+        assert_eq!(copied, Some(target_path.to_string_lossy().into_owned()));
+        assert!(copy_action_was_none, "copy icon must not select card");
+
+        // Drag from the project title toward the terminal panel on the right.
+        let mut payload: Option<std::sync::Arc<std::path::PathBuf>> = None;
+        for y in (95..145).step_by(6) {
+            let start = egui::pos2(45.0, y as f32);
+            let end = egui::pos2(360.0, y as f32);
+            let _ = run(vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton {
+                    pos: start,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            let _ = run(vec![egui::Event::PointerMoved(end)]);
+            payload = egui::DragAndDrop::payload::<std::path::PathBuf>(&ctx);
+            let _ = run(vec![egui::Event::PointerButton {
+                pos: end,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+            if payload.is_some() {
+                break;
+            }
+        }
+        assert_eq!(payload.as_deref(), Some(&target_path));
     }
 
     #[test]
