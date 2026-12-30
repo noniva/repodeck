@@ -1,0 +1,11 @@
+target/
+.secret/
+.superpowers/
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.local
+.DS_Store
+.worktrees/
+.impeccable/

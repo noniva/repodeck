@@ -1,0 +1,35 @@
+[package]
+name = "repodeck"
+version = "0.2.4"
+edition = "2021"
+description = "Lightweight native Rust desktop workbench for managing local repositories, rich file previews, and multi-session AI terminals."
+license = "MIT"
+repository = "https://github.com/noniva/repodeck"
+readme = "README.md"
+keywords = ["desktop", "workbench", "terminal", "git", "egui"]
+categories = ["development-tools", "gui"]
+
+[dependencies]
+eframe = { version = "0.35.0", default-features = false, features = ["default_fonts", "glow", "accesskit", "x11", "wayland"] }
+egui = "0.35.0"
+egui_extras = { version = "0.35.0", features = ["syntect"] }
+egui_tiles = "0.16.0"
+egui_commonmark = "0.24.0"
+portable-pty = "0.9.0"
+vt100 = "0.18.1"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+rfd = "0.18.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+arboard = { version = "3.7", default-features = false, features = ["image-data"] }
+serde_json = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSImage", "NSPasteboard", "NSResponder"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSArray", "NSData", "NSString"] }
+
+[dev-dependencies]
+tempfile = "3.14"

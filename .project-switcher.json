@@ -1,0 +1,7 @@
+{
+  "displayName": "RepoDeck",
+  "icon": "assets/app-icon.png",
+  "color": "#2ED8F3",
+  "tags": ["Active", "Rust", "Desktop", "AI"],
+  "note": "Pure Rust desktop workbench for managing repositories, file previews, and AI terminals."
+}
