@@ -60,6 +60,12 @@ pub enum TextKey {
     HistoryFilterAll,
     RefreshHistory,
     CopyPath,
+    WebPreview,
+    PickElement,
+    PickingHint,
+    ViewportDesktop,
+    ViewportMobile,
+    WebUrlPlaceholder,
 }
 
 pub fn tr(locale: Locale, key: TextKey) -> &'static str {
@@ -196,6 +202,18 @@ pub fn tr(locale: Locale, key: TextKey) -> &'static str {
         (Locale::Th, TextKey::RefreshHistory) => "รีเฟรชประวัติแชท",
         (Locale::En, TextKey::CopyPath) => "Copy path",
         (Locale::Th, TextKey::CopyPath) => "คัดลอก path",
+        (Locale::En, TextKey::WebPreview) => "Web Preview",
+        (Locale::Th, TextKey::WebPreview) => "พรีวิวเว็บ",
+        (Locale::En, TextKey::PickElement) => "Pick",
+        (Locale::Th, TextKey::PickElement) => "เลือกจุด",
+        (Locale::En, TextKey::PickingHint) => "Click an element on the page to send it to Terminal (Esc to cancel)",
+        (Locale::Th, TextKey::PickingHint) => "คลิกเลือกจุดบนหน้าเว็บเพื่อส่งเข้า Terminal (กด Esc เพื่อยกเลิก)",
+        (Locale::En, TextKey::ViewportDesktop) => "Desktop",
+        (Locale::Th, TextKey::ViewportDesktop) => "เดสก์ท็อป",
+        (Locale::En, TextKey::ViewportMobile) => "Mobile",
+        (Locale::Th, TextKey::ViewportMobile) => "มือถือ",
+        (Locale::En, TextKey::WebUrlPlaceholder) => "http://localhost:3000",
+        (Locale::Th, TextKey::WebUrlPlaceholder) => "http://localhost:3000",
     }
 }
 
@@ -231,6 +249,12 @@ mod tests {
                 TextKey::HistoryFilterAll,
                 TextKey::RefreshHistory,
                 TextKey::CopyPath,
+                TextKey::WebPreview,
+                TextKey::PickElement,
+                TextKey::PickingHint,
+                TextKey::ViewportDesktop,
+                TextKey::ViewportMobile,
+                TextKey::WebUrlPlaceholder,
             ] {
                 assert!(!tr(locale, key).trim().is_empty());
             }

@@ -1,5 +1,6 @@
 use crate::explorer::PreviewContent;
 use crate::media::{format_time, open_with_system, MediaPlayer, ModelViewerState, PdfViewState};
+use crate::web_preview::{ViewportMode, WebPreviewState};
 use crate::state::Locale;
 use crate::terminal::TerminalManager;
 use crate::ui::i18n::{tr, TextKey};
@@ -40,6 +41,7 @@ pub struct WorkbenchBehavior<'a> {
     pub request_video_frame: bool,
     pub model_viewer: &'a mut ModelViewerState,
     pub pdf_viewer: &'a mut PdfViewState,
+    pub web_preview: &'a mut WebPreviewState,
     pub terminals: &'a mut TerminalManager,
     pub focused_terminal: &'a mut Option<u64>,
     pub request_preview_reload: bool,
@@ -164,7 +166,41 @@ impl<'a> WorkbenchBehavior<'a> {
                         ui.add_space(12.0);
                         ui.spacing_mut().item_spacing.x = 8.0;
 
-                        if self.preview.is_some() {
+                        let is_html_file = self
+                            .preview_path
+                            .and_then(|p| p.extension())
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| {
+                                e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm")
+                            });
+                        let web_col = if self.web_preview.active || is_html_file {
+                            ACCENT_CYAN
+                        } else {
+                            INK_SECONDARY
+                        };
+                        if icon_button(
+                            ui,
+                            Icon::Globe,
+                            12.0,
+                            web_col,
+                            tr(self.locale, TextKey::WebPreview),
+                        )
+                        .clicked()
+                        {
+                            if self.web_preview.active {
+                                self.web_preview.active = false;
+                                self.web_preview.picking = false;
+                            } else {
+                                self.web_preview.active = true;
+                                if is_html_file {
+                                    self.web_preview.req_navigate = self
+                                        .preview_path
+                                        .map(|p| crate::web_preview::path_to_file_url(p));
+                                }
+                            }
+                        }
+
+                        if !self.web_preview.active && self.preview.is_some() {
                             if icon_button(ui, Icon::Close, 11.0, INK_SECONDARY, "Close").clicked()
                             {
                                 self.request_preview_close = true;
@@ -328,27 +364,38 @@ impl<'a> WorkbenchBehavior<'a> {
                                 ui.spacing_mut().item_spacing.x = 8.0;
                                 draw_icon(
                                     ui,
-                                    Icon::FileCode,
+                                    if self.web_preview.active {
+                                        Icon::Globe
+                                    } else {
+                                        Icon::FileCode
+                                    },
                                     13.0,
-                                    if self.preview.is_some() {
+                                    if self.web_preview.active || self.preview.is_some() {
                                         ACCENT_CYAN
                                     } else {
                                         INK_MUTED
                                     },
                                 );
-                                let path_label = self
-                                    .preview_path
-                                    .map(|p| {
-                                        let parts: Vec<_> = p
-                                            .components()
-                                            .filter_map(|c| c.as_os_str().to_str())
-                                            .collect();
-                                        let take = parts.len().min(3);
-                                        parts[parts.len() - take..].join(" / ")
-                                    })
-                                    .unwrap_or_else(|| {
-                                        tr(self.locale, TextKey::SelectFileHint).to_string()
-                                    });
+                                let path_label = if self.web_preview.active {
+                                    if self.web_preview.current_url.is_empty() {
+                                        self.web_preview.url_input.clone()
+                                    } else {
+                                        self.web_preview.current_url.clone()
+                                    }
+                                } else {
+                                    self.preview_path
+                                        .map(|p| {
+                                            let parts: Vec<_> = p
+                                                .components()
+                                                .filter_map(|c| c.as_os_str().to_str())
+                                                .collect();
+                                            let take = parts.len().min(3);
+                                            parts[parts.len() - take..].join(" / ")
+                                        })
+                                        .unwrap_or_else(|| {
+                                            tr(self.locale, TextKey::SelectFileHint).to_string()
+                                        })
+                                };
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(path_label)
@@ -368,6 +415,11 @@ impl<'a> WorkbenchBehavior<'a> {
             [pos2(hr.left(), hr.bottom()), pos2(hr.right(), hr.bottom())],
             Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 18)),
         );
+
+        if self.web_preview.active {
+            self.show_web_preview(ui);
+            return;
+        }
 
         let preview_tabs = build_preview_tabs(self.pinned_previews, self.preview_path);
         if !preview_tabs.is_empty() {
@@ -783,6 +835,197 @@ impl<'a> WorkbenchBehavior<'a> {
                         }
                     });
             });
+    }
+
+    fn show_web_preview(&mut self, ui: &mut Ui) {
+        egui::Frame::NONE
+            .fill(Color32::from_rgb(0x1f, 0x22, 0x29))
+            .inner_margin(Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if icon_button(ui, Icon::ChevronLeft, 12.0, INK_SECONDARY, "Back").clicked() {
+                        self.web_preview.req_back = true;
+                    }
+                    if icon_button(ui, Icon::ChevronRight, 12.0, INK_SECONDARY, "Forward")
+                        .clicked()
+                    {
+                        self.web_preview.req_forward = true;
+                    }
+                    if icon_button(ui, Icon::Refresh, 12.0, INK_SECONDARY, "Reload").clicked() {
+                        self.web_preview.req_reload = true;
+                    }
+
+                    // Reserve right-side controls before the URL input expands to fill the center.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if icon_button(ui, Icon::Close, 11.0, INK_SECONDARY, "Close").clicked() {
+                            self.web_preview.req_close = true;
+                        }
+                        if icon_button(
+                            ui,
+                            Icon::ExternalLink,
+                            12.0,
+                            INK_SECONDARY,
+                            tr(self.locale, TextKey::OpenExternal),
+                        )
+                        .clicked()
+                        {
+                            let url = if !self.web_preview.current_url.is_empty() {
+                                self.web_preview.current_url.clone()
+                            } else {
+                                self.web_preview.url_input.clone()
+                            };
+                            if let Some(norm) = crate::web_preview::normalize_preview_url(&url) {
+                                ui.ctx().open_url(egui::OpenUrl::new_tab(norm));
+                            }
+                        }
+
+                        let pick_active = self.web_preview.picking;
+                        let pick_fill = if pick_active {
+                            Color32::from_rgba_unmultiplied(46, 216, 243, 46)
+                        } else {
+                            PILL_FILL
+                        };
+                        let pick_stroke = if pick_active {
+                            Stroke::new(1.0, ACCENT_CYAN)
+                        } else {
+                            Stroke::new(1.0, BORDER_STRONG)
+                        };
+                        let pick_col = if pick_active {
+                            ACCENT_CYAN
+                        } else {
+                            INK_PRIMARY
+                        };
+                        let pick_resp = egui::Frame::NONE
+                            .fill(pick_fill)
+                            .stroke(pick_stroke)
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::symmetric(8, 3))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                draw_icon(ui, Icon::Crosshair, 11.5, pick_col);
+                                ui.label(
+                                    RichText::new(tr(self.locale, TextKey::PickElement))
+                                        .small()
+                                        .color(pick_col),
+                                );
+                            })
+                            .response;
+                        let pick_btn = ui.interact(
+                            pick_resp.rect,
+                            pick_resp.id,
+                            Sense::click(),
+                        );
+                        if pick_btn.clicked() {
+                            self.web_preview.req_toggle_pick = true;
+                        }
+
+                        let vp_label = match self.web_preview.viewport {
+                            ViewportMode::Desktop => tr(self.locale, TextKey::ViewportDesktop),
+                            ViewportMode::Mobile => tr(self.locale, TextKey::ViewportMobile),
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(vp_label).small().color(INK_SECONDARY),
+                                )
+                                .fill(PILL_FILL)
+                                .stroke(Stroke::new(1.0, BORDER_STRONG))
+                                .corner_radius(CornerRadius::same(7)),
+                            )
+                            .clicked()
+                        {
+                            self.web_preview.viewport = match self.web_preview.viewport {
+                                ViewportMode::Desktop => ViewportMode::Mobile,
+                                ViewportMode::Mobile => ViewportMode::Desktop,
+                            };
+                        }
+
+                        let url_w = ui.available_width().max(80.0);
+                        let resp = egui::Frame::NONE
+                            .fill(BG_CANVAS)
+                            .stroke(Stroke::new(1.0, BORDER_STRONG))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::symmetric(8, 4))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.web_preview.url_input)
+                                        .id_salt("web_preview_url_input")
+                                        .frame(egui::Frame::NONE)
+                                        .margin(Margin::ZERO)
+                                        .font(FontId::monospace(11.5))
+                                        .hint_text(tr(self.locale, TextKey::WebUrlPlaceholder))
+                                        .desired_width((url_w - 18.0).max(40.0)),
+                                )
+                            })
+                            .inner;
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            self.web_preview.req_navigate =
+                                Some(self.web_preview.url_input.clone());
+                        }
+                    });
+                });
+            });
+
+        if self.web_preview.picking
+            || self.web_preview.last_picked_summary.is_some()
+            || self.web_preview.error.is_some()
+        {
+            egui::Frame::NONE
+                .fill(Color32::from_rgb(0x18, 0x1a, 0x20))
+                .inner_margin(Margin::symmetric(12, 4))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if let Some(err) = &self.web_preview.error {
+                        ui.label(RichText::new(err).small().color(STATUS_ROSE));
+                    } else if self.web_preview.picking {
+                        ui.label(
+                            RichText::new(tr(self.locale, TextKey::PickingHint))
+                                .small()
+                                .color(ACCENT_CYAN),
+                        );
+                    } else if let Some(summary) = &self.web_preview.last_picked_summary {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("Sent to Terminal: {summary}"))
+                                    .monospace()
+                                    .small()
+                                    .color(ACCENT_TEAL),
+                            )
+                            .truncate(),
+                        );
+                    }
+                });
+        }
+
+        let stage = ui.available_rect_before_wrap();
+        if stage.width() > 2.0 && stage.height() > 2.0 {
+            ui.painter()
+                .rect_filled(stage, CornerRadius::same(0), Color32::from_rgb(0x14, 0x16, 0x1b));
+            let view_rect = match self.web_preview.viewport {
+                ViewportMode::Desktop => stage.shrink(2.0),
+                ViewportMode::Mobile => {
+                    let target_w = 390.0_f32.min((stage.width() - 16.0).max(160.0));
+                    let left = stage.center().x - target_w * 0.5;
+                    let r = Rect::from_min_max(
+                        pos2(left, stage.top() + 8.0),
+                        pos2(left + target_w, (stage.bottom() - 8.0).max(stage.top() + 40.0)),
+                    );
+                    ui.painter().rect_stroke(
+                        r.expand(1.5),
+                        CornerRadius::same(10),
+                        Stroke::new(1.5, BORDER_STRONG),
+                        egui::StrokeKind::Outside,
+                    );
+                    r
+                }
+            };
+            if self.web_preview.error.is_none() {
+                self.web_preview.stage_rect = Some(view_rect);
+            }
+        }
     }
 
     fn show_pdf_preview(&mut self, ui: &mut Ui, path: &std::path::Path, size: u64) {
@@ -2023,7 +2266,7 @@ fn handle_terminal_ime_event(
     }
 }
 
-fn append_pasted_bytes(outbound: &mut Vec<u8>, text: &str, bracketed: bool) {
+pub(crate) fn append_pasted_bytes(outbound: &mut Vec<u8>, text: &str, bracketed: bool) {
     let normalized = text.replace("\r\n", "\n");
     if bracketed {
         // Strip any embedded end-marker so pasted text cannot break out of paste mode and auto-run.

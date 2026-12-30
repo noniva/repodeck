@@ -1,5 +1,6 @@
-use crate::terminal::DockStatus;
+use crate::terminal::{DockStatus, ProjectRunState};
 use image::{ImageFormat, RgbaImage};
+use std::collections::HashMap;
 use std::io::Cursor;
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/app-icon.png");
@@ -122,6 +123,46 @@ pub fn apply_dock_status(status: DockStatus) {
 #[cfg(not(target_os = "macos"))]
 pub fn apply_dock_status(_status: DockStatus) {}
 
+pub fn finished_running_projects(
+    prev: &mut HashMap<i64, ProjectRunState>,
+    current: impl IntoIterator<Item = (i64, ProjectRunState)>,
+) -> Vec<i64> {
+    let mut next = HashMap::new();
+    let mut finished = Vec::new();
+    for (project_id, state) in current {
+        if state == ProjectRunState::Done
+            && prev.get(&project_id) == Some(&ProjectRunState::Running)
+        {
+            finished.push(project_id);
+        }
+        next.insert(project_id, state);
+    }
+    *prev = next;
+    finished
+}
+
+pub fn any_project_finished_running(
+    prev: &mut HashMap<i64, ProjectRunState>,
+    current: impl IntoIterator<Item = (i64, ProjectRunState)>,
+) -> bool {
+    !finished_running_projects(prev, current).is_empty()
+}
+
+#[cfg(target_os = "macos")]
+pub fn request_dock_attention_critical() {
+    use objc2_app_kit::{NSApplication, NSRequestUserAttentionType};
+    use objc2_foundation::MainThreadMarker;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    let _ = app.requestUserAttention(NSRequestUserAttentionType::CriticalRequest);
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn request_dock_attention_critical() {}
+
 fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     [
         a[0] + (b[0] - a[0]) * t,
@@ -224,5 +265,41 @@ mod tests {
         assert!(render_dock_icon_png(DockStatus::AllDone)
             .unwrap()
             .starts_with(b"\x89PNG"));
+    }
+
+    #[test]
+    fn detects_running_to_done_transition_for_any_single_project() {
+        let mut prev = HashMap::new();
+
+        // None -> Done does not bounce.
+        assert!(!any_project_finished_running(
+            &mut prev,
+            [(1, ProjectRunState::Done)]
+        ));
+        // Running -> Running does not bounce.
+        assert!(!any_project_finished_running(
+            &mut prev,
+            [(1, ProjectRunState::Running), (2, ProjectRunState::Running)]
+        ));
+        // Project 1 Running -> Done bounces even while Project 2 is still Running.
+        assert_eq!(
+            finished_running_projects(
+                &mut prev,
+                [(1, ProjectRunState::Done), (2, ProjectRunState::Running)]
+            ),
+            vec![1]
+        );
+        // Repeating the same state does not bounce again.
+        assert!(!any_project_finished_running(
+            &mut prev,
+            [(1, ProjectRunState::Done), (2, ProjectRunState::Running)]
+        ));
+        // Project 2 Running -> Done bounces too.
+        assert!(any_project_finished_running(
+            &mut prev,
+            [(1, ProjectRunState::Done), (2, ProjectRunState::Done)]
+        ));
+        // Closing projects never triggers a false bounce.
+        assert!(!any_project_finished_running(&mut prev, []));
     }
 }

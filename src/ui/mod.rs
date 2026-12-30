@@ -20,8 +20,10 @@ use crate::state::{
     AppSettings, GlowAnimationMode, ProjectRecord, SavedTerminal, SessionSnapshot, StateStore,
     DEFAULT_AGENTS,
 };
-use crate::terminal::{DockStatus, TerminalManager};
-use crate::ui::dock_icon::apply_dock_status;
+use crate::terminal::{DockStatus, ProjectRunState, TerminalManager};
+use crate::ui::dock_icon::{
+    apply_dock_status, finished_running_projects, request_dock_attention_critical,
+};
 use crate::ui::explorer_pane::{remap_path, ExplorerAction, ExplorerState};
 use crate::ui::history_pane::{show_history_pane, HistoryAction};
 use crate::ui::i18n::{tr, TextKey};
@@ -34,7 +36,11 @@ use crate::ui::theme::{
     RADIUS_WINDOW, STATUS_ROSE,
 };
 use crate::ui::workbench::{
-    collapse_thai_sara_am, expand_thai_sara_am, Pane, WorkbenchBehavior,
+    append_pasted_bytes, collapse_thai_sara_am, expand_thai_sara_am, Pane, WorkbenchBehavior,
+};
+use crate::web_preview::{
+    file_url_to_path, format_picked_element_for_terminal, normalize_preview_url, NativeWebView,
+    PickedElement, WebPreviewEvent, WebPreviewState,
 };
 use egui::{Color32, CornerRadius, RichText, Stroke};
 use egui_commonmark::CommonMarkCache;
@@ -85,6 +91,8 @@ pub struct RepoDeckApp {
     media_player: MediaPlayer,
     model_viewer: ModelViewerState,
     pdf_viewer: PdfViewState,
+    web_preview: WebPreviewState,
+    native_webview: Option<NativeWebView>,
     terminals: TerminalManager,
     focused_terminal: Option<u64>,
     pending_terminals: Vec<SavedTerminal>,
@@ -101,6 +109,8 @@ pub struct RepoDeckApp {
     docked_preview_active: bool,
     pre_expand_term_w: Option<f32>,
     last_dock_status: DockStatus,
+    last_project_run_states: HashMap<i64, ProjectRunState>,
+    unseen_done_projects: HashSet<i64>,
     status_note: Option<String>,
 }
 
@@ -161,6 +171,8 @@ impl RepoDeckApp {
             media_player: MediaPlayer::default(),
             model_viewer: ModelViewerState::default(),
             pdf_viewer: PdfViewState::default(),
+            web_preview: WebPreviewState::default(),
+            native_webview: None,
             terminals: TerminalManager::default(),
             focused_terminal: None,
             pending_terminals: Vec::new(),
@@ -177,6 +189,8 @@ impl RepoDeckApp {
             docked_preview_active: false,
             pre_expand_term_w: None,
             last_dock_status: DockStatus::None,
+            last_project_run_states: HashMap::new(),
+            unseen_done_projects: HashSet::new(),
             status_note: None,
         };
         app.refresh_project_metas(&cc.egui_ctx);
@@ -280,6 +294,8 @@ impl RepoDeckApp {
             self.status_note = Some(self.unsaved_note());
             return;
         }
+        self.web_preview.active = false;
+        self.web_preview.picking = false;
         self.armed_action = None;
         let loaded = load_preview(&path);
         self.preview_texture = None;
@@ -817,13 +833,184 @@ impl RepoDeckApp {
         }
     }
 
+    fn send_picked_element_to_terminal(&mut self, el: &PickedElement, ctx: &egui::Context) {
+        let text = format_picked_element_for_terminal(el);
+        let target_sid = self
+            .focused_terminal
+            .filter(|&sid| {
+                self.terminals
+                    .get(sid)
+                    .is_some_and(|s| s.alive && Some(s.project_id) == self.selected_id)
+            })
+            .or_else(|| {
+                self.terminals
+                    .sessions
+                    .iter()
+                    .rev()
+                    .find(|s| s.alive && Some(s.project_id) == self.selected_id)
+                    .map(|s| s.id)
+            });
+        if let Some(sid) = target_sid {
+            if let Some(sess) = self.terminals.get_mut(sid) {
+                let bracketed = sess.parser.screen().bracketed_paste();
+                let mut outbound = Vec::new();
+                append_pasted_bytes(&mut outbound, &text, bracketed);
+                if sess.parser.screen().scrollback() > 0 {
+                    sess.parser.screen_mut().set_scrollback(0);
+                }
+                let _ = sess.write_bytes(&outbound);
+                sess.has_unread_output = false;
+            }
+            self.focused_terminal = Some(sid);
+            self.docked_preview_active = false;
+            ctx.memory_mut(|m| {
+                if let Some(focused) = m.focused() {
+                    m.surrender_focus(focused);
+                }
+            });
+            self.status_note = None;
+        } else {
+            ctx.copy_text(text);
+            self.status_note = Some(match self.settings.locale {
+                crate::state::Locale::Th => {
+                    "ยังไม่มี Terminal เปิดอยู่ คัดลอก element ลง clipboard แล้ว".into()
+                }
+                crate::state::Locale::En => {
+                    "No live terminal; copied picked element to clipboard".into()
+                }
+            });
+        }
+    }
+
+    fn sync_web_preview(&mut self, ctx: &egui::Context) {
+        if self.web_preview.req_close {
+            self.web_preview.req_close = false;
+            self.web_preview.active = false;
+            self.web_preview.picking = false;
+            self.web_preview.req_navigate = None;
+            self.web_preview.req_reload = false;
+            self.web_preview.req_back = false;
+            self.web_preview.req_forward = false;
+            self.web_preview.req_toggle_pick = false;
+            self.native_webview = None;
+            return;
+        }
+
+        let project_root = self.selected_project().map(|p| p.path.clone());
+
+        if self.web_preview.active && self.native_webview.is_none() && self.web_preview.error.is_none()
+        {
+            match NativeWebView::new(ctx.clone()) {
+                Ok(wv) => {
+                    if self.web_preview.req_navigate.is_none() {
+                        if let Some(url) = normalize_preview_url(&self.web_preview.url_input) {
+                            self.web_preview.url_input = url.clone();
+                            self.web_preview.current_url = url.clone();
+                            self.web_preview.file_mtime =
+                                file_url_to_path(&url).and_then(|p| file_mtime(&p));
+                            if let Err(err) = wv.navigate(&url, project_root.as_deref()) {
+                                self.web_preview.error = Some(err);
+                            }
+                        }
+                    }
+                    self.native_webview = Some(wv);
+                }
+                Err(err) => {
+                    self.web_preview.error = Some(err);
+                }
+            }
+        }
+
+        if let Some(raw_url) = self.web_preview.req_navigate.take() {
+            self.web_preview.picking = false;
+            if let Some(url) = normalize_preview_url(&raw_url) {
+                self.web_preview.url_input = url.clone();
+                self.web_preview.current_url = url.clone();
+                self.web_preview.file_mtime = file_url_to_path(&url).and_then(|p| file_mtime(&p));
+                self.web_preview.error = None;
+                if let Some(wv) = &self.native_webview {
+                    if let Err(err) = wv.navigate(&url, project_root.as_deref()) {
+                        self.web_preview.error = Some(err);
+                    }
+                }
+            } else {
+                self.web_preview.error = Some(format!("Invalid or blocked URL: {raw_url}"));
+            }
+        }
+
+        let mut picked_elements = Vec::new();
+        let mut picker_cancelled = false;
+        let url_focused = ctx
+            .memory(|m| m.focused())
+            .is_some_and(|id| id == egui::Id::new("web_preview_url_input"));
+        if let Some(wv) = &mut self.native_webview {
+            if self.web_preview.req_reload {
+                self.web_preview.req_reload = false;
+                self.web_preview.picking = false;
+                wv.reload();
+            }
+            if self.web_preview.req_back {
+                self.web_preview.req_back = false;
+                self.web_preview.picking = false;
+                wv.go_back();
+            }
+            if self.web_preview.req_forward {
+                self.web_preview.req_forward = false;
+                self.web_preview.picking = false;
+                wv.go_forward();
+            }
+            if self.web_preview.req_toggle_pick {
+                self.web_preview.req_toggle_pick = false;
+                self.web_preview.picking = !self.web_preview.picking;
+                wv.set_picker_active(self.web_preview.picking);
+            }
+            for ev in wv.poll_events() {
+                match ev {
+                    WebPreviewEvent::Picked(el) => picked_elements.push(el),
+                    WebPreviewEvent::PickerCancelled => picker_cancelled = true,
+                    WebPreviewEvent::UrlChanged(u) => {
+                        self.web_preview.current_url = u.clone();
+                        if !url_focused {
+                            self.web_preview.url_input = u;
+                        }
+                    }
+                }
+            }
+            if let Some(cur) = wv.current_url() {
+                if !cur.is_empty() && cur != self.web_preview.current_url {
+                    self.web_preview.current_url = cur.clone();
+                    if !url_focused {
+                        self.web_preview.url_input = cur;
+                    }
+                }
+            }
+            let any_popup = egui::Popup::is_any_open(ctx);
+            let visible_rect = if self.web_preview.active && !any_popup {
+                self.web_preview.stage_rect
+            } else {
+                None
+            };
+            wv.sync_frame(visible_rect);
+        } else {
+            self.web_preview.req_reload = false;
+            self.web_preview.req_back = false;
+            self.web_preview.req_forward = false;
+            self.web_preview.req_toggle_pick = false;
+        }
+
+        if picker_cancelled {
+            self.web_preview.picking = false;
+        }
+        for el in picked_elements {
+            self.web_preview.picking = false;
+            self.web_preview.last_picked_summary =
+                Some(format!("<{}> {}", el.tag, el.selector));
+            self.send_picked_element_to_terminal(&el, ctx);
+        }
+    }
+
     fn poll_background(&mut self, ctx: &egui::Context) {
         self.terminals.poll_all();
-        let dock_status = self.terminals.dock_status(Instant::now());
-        if dock_status != self.last_dock_status {
-            self.last_dock_status = dock_status;
-            apply_dock_status(dock_status);
-        }
         self.poll_video_frame(ctx);
         self.poll_pdf_frame(ctx);
         self.poll_history_rx();
@@ -856,7 +1043,40 @@ impl RepoDeckApp {
                     }
                 }
             }
+            if self.web_preview.active {
+                if let Some(p) = file_url_to_path(&self.web_preview.current_url) {
+                    let latest = file_mtime(&p);
+                    if latest != self.web_preview.file_mtime {
+                        self.web_preview.file_mtime = latest;
+                        if let Some(wv) = &self.native_webview {
+                            wv.reload();
+                        }
+                    }
+                }
+            }
             ctx.request_repaint_after(Duration::from_secs(2));
+        }
+        let now = Instant::now();
+        let dock_status = self.terminals.dock_status(now);
+        if dock_status != self.last_dock_status {
+            self.last_dock_status = dock_status;
+            apply_dock_status(dock_status);
+        }
+        let finished = finished_running_projects(
+            &mut self.last_project_run_states,
+            self.terminals.project_run_states(now),
+        );
+        self.unseen_done_projects.retain(|id| {
+            self.selected_id != Some(*id)
+                && self.last_project_run_states.get(id) == Some(&ProjectRunState::Done)
+        });
+        for pid in &finished {
+            if self.selected_id != Some(*pid) {
+                self.unseen_done_projects.insert(*pid);
+            }
+        }
+        if !finished.is_empty() {
+            request_dock_attention_critical();
         }
     }
 }
@@ -867,6 +1087,7 @@ impl eframe::App for RepoDeckApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.native_webview = None;
         self.persist_session();
     }
 
@@ -876,6 +1097,7 @@ impl eframe::App for RepoDeckApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.web_preview.stage_rect = None;
         self.poll_background(&ctx);
 
         let window_rect = ui.max_rect();
@@ -1353,10 +1575,12 @@ impl eframe::App for RepoDeckApp {
                                     &self.project_metas,
                                     &self.terminals,
                                     self.settings.light_animations,
+                                    &self.unseen_done_projects,
                                 );
                                 if let Some(act) = action {
                                     match act {
                                         SidebarAction::Select(id) => {
+                                            self.unseen_done_projects.remove(&id);
                                             let changed = self.selected_id != Some(id);
                                             self.selected_id = Some(id);
                                             if changed {
@@ -1425,6 +1649,7 @@ impl eframe::App for RepoDeckApp {
                                             }
                                         }
                                         SidebarAction::Remove(id) => {
+                                            self.unseen_done_projects.remove(&id);
                                             if let Err(err) = self.store.remove_project(id) {
                                                 self.status_note = Some(err.to_string());
                                             }
@@ -1848,6 +2073,7 @@ impl eframe::App for RepoDeckApp {
                                 request_video_frame: false,
                                 model_viewer: &mut self.model_viewer,
                                 pdf_viewer: &mut self.pdf_viewer,
+                                web_preview: &mut self.web_preview,
                                 terminals: &mut self.terminals,
                                 focused_terminal: &mut self.focused_terminal,
                                 request_preview_reload: false,
@@ -1975,6 +2201,7 @@ impl eframe::App for RepoDeckApp {
                 self.open_preview(p, &ctx);
             }
         }
+        self.sync_web_preview(&ctx);
     }
 }
 
@@ -2845,6 +3072,7 @@ impl RepoDeckApp {
                         request_video_frame: false,
                         model_viewer: &mut self.model_viewer,
                         pdf_viewer: &mut self.pdf_viewer,
+                        web_preview: &mut self.web_preview,
                         terminals: &mut self.terminals,
                         focused_terminal: &mut self.focused_terminal,
                         request_preview_reload: false,
@@ -2888,6 +3116,7 @@ impl RepoDeckApp {
                                 request_video_frame: false,
                                 model_viewer: &mut self.model_viewer,
                                 pdf_viewer: &mut self.pdf_viewer,
+                                web_preview: &mut self.web_preview,
                                 terminals: &mut self.terminals,
                                 focused_terminal: &mut self.focused_terminal,
                                 request_preview_reload: false,

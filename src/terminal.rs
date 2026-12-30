@@ -1080,6 +1080,20 @@ impl TerminalManager {
         }
     }
 
+    pub fn project_run_states(&self, now: Instant) -> Vec<(i64, ProjectRunState)> {
+        let mut out = Vec::new();
+        for (i, s) in self.sessions.iter().enumerate() {
+            if self.sessions[..i]
+                .iter()
+                .any(|p| p.project_id == s.project_id)
+            {
+                continue;
+            }
+            out.push((s.project_id, self.project_run_state(s.project_id, now)));
+        }
+        out
+    }
+
     pub fn dock_status(&self, now: Instant) -> DockStatus {
         let mut any_done = false;
         for (i, s) in self.sessions.iter().enumerate() {

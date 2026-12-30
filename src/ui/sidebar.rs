@@ -9,7 +9,7 @@ use crate::ui::theme::{
     TILE_FILL,
 };
 use egui::{Color32, CornerRadius, RichText, Stroke, Ui, Vec2};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 pub struct ProjectMetaView {
@@ -35,6 +35,7 @@ pub fn show_sidebar(
     project_metas: &HashMap<i64, ProjectMetaView>,
     terminals: &TerminalManager,
     light_animations: GlowAnimationMode,
+    unseen_done_projects: &HashSet<i64>,
 ) -> Option<SidebarAction> {
     let mut action = None;
 
@@ -183,6 +184,7 @@ pub fn show_sidebar(
                         project_metas.get(&p.id),
                         terminals,
                         light_animations,
+                        unseen_done_projects,
                     ) {
                         action = Some(a);
                     }
@@ -212,6 +214,7 @@ pub fn show_sidebar(
                         project_metas.get(&p.id),
                         terminals,
                         light_animations,
+                        unseen_done_projects,
                     ) {
                         action = Some(a);
                     }
@@ -231,6 +234,7 @@ fn project_row(
     meta_view: Option<&ProjectMetaView>,
     terminals: &TerminalManager,
     light_animations: GlowAnimationMode,
+    unseen_done_projects: &HashSet<i64>,
 ) -> Option<SidebarAction> {
     let mut action = None;
     let mut consumed_click = false;
@@ -246,25 +250,33 @@ fn project_row(
     if copied_flash {
         ui.ctx().request_repaint_after(Duration::from_millis(100));
     }
+    let unseen_done =
+        !is_selected && run_state == ProjectRunState::Done && unseen_done_projects.contains(&p.id);
     let state_id = ui.make_persistent_id(("project_run_anim", p.id));
-    let (prev_state, done_flash_start) = ui
+    let (prev_state, mut done_flash_start) = ui
         .data(|d| d.get_temp::<(ProjectRunState, f64)>(state_id))
         .unwrap_or((run_state, -10.0));
-    let done_flash_start =
-        if prev_state == ProjectRunState::Running && run_state == ProjectRunState::Done {
-            now_t
-        } else {
-            done_flash_start
-        };
+    if prev_state == ProjectRunState::Running && run_state == ProjectRunState::Done {
+        done_flash_start = now_t;
+    } else if unseen_done && done_flash_start < 0.0 {
+        // Anchor loop start if the project finished while another sidebar tab was open.
+        done_flash_start = now_t;
+    } else if run_state != ProjectRunState::Done {
+        done_flash_start = -10.0;
+    }
     ui.data_mut(|d| d.insert_temp(state_id, (run_state, done_flash_start)));
     let done_elapsed = (now_t - done_flash_start) as f32;
-    let done_flash_active = light_animations != GlowAnimationMode::Off
-        && run_state == ProjectRunState::Done
-        && (0.0..1.25).contains(&done_elapsed);
+    let done_flash_progress = if light_animations == GlowAnimationMode::Off {
+        None
+    } else {
+        compute_done_flash_progress(run_state, is_selected, unseen_done, done_elapsed)
+    };
     match light_animations {
         GlowAnimationMode::Off => {}
         GlowAnimationMode::Eco => {
-            if done_flash_active {
+            if unseen_done {
+                ui.ctx().request_repaint_after(Duration::from_millis(120));
+            } else if done_flash_progress.is_some() {
                 ui.ctx().request_repaint_after(Duration::from_millis(50));
             } else if run_state == ProjectRunState::Running {
                 // ~4 FPS breathing glow stays visibly smooth while cutting repaints 2.5x vs 10 FPS orbit.
@@ -272,7 +284,7 @@ fn project_row(
             }
         }
         GlowAnimationMode::Full => {
-            if done_flash_active {
+            if unseen_done || done_flash_progress.is_some() {
                 ui.ctx().request_repaint_after(Duration::from_millis(50));
             } else if run_state == ProjectRunState::Running {
                 ui.ctx().request_repaint_after(Duration::from_millis(100));
@@ -526,8 +538,8 @@ fn project_row(
                                         ),
                                         Some(pulse * 0.85),
                                     )
-                                } else if done_flash_active {
-                                    (dot_base, Some((done_elapsed / 1.25).clamp(0.0, 1.0)))
+                                } else if let Some(rp) = done_flash_progress {
+                                    (dot_base, Some(rp))
                                 } else {
                                     (dot_base, None)
                                 }
@@ -545,8 +557,8 @@ fn project_row(
                                         ),
                                         Some((now_t * 1.15).fract() as f32),
                                     )
-                                } else if done_flash_active {
-                                    (dot_base, Some((done_elapsed / 1.25).clamp(0.0, 1.0)))
+                                } else if let Some(rp) = done_flash_progress {
+                                    (dot_base, Some(rp))
                                 } else {
                                     (dot_base, None)
                                 }
@@ -720,12 +732,21 @@ fn project_row(
             }
         },
         ProjectRunState::Done => {
-            paint_done_card_glow(
-                ui.painter(),
-                inner.response.rect,
-                done_flash_active.then_some(done_elapsed / 1.25),
-                is_selected,
-            );
+            if light_animations == GlowAnimationMode::Off && unseen_done {
+                ui.painter().rect_stroke(
+                    inner.response.rect,
+                    CornerRadius::same(9),
+                    Stroke::new(1.5, ACCENT_TEAL),
+                    egui::StrokeKind::Inside,
+                );
+            } else {
+                paint_done_card_glow(
+                    ui.painter(),
+                    inner.response.rect,
+                    done_flash_progress,
+                    is_selected,
+                );
+            }
         }
         ProjectRunState::None => {}
     }
@@ -830,6 +851,22 @@ fn paint_running_border_glow(
         };
         painter.line_segment([p0, p1], Stroke::new(1.2 + fade * 1.1, color));
     }
+}
+
+fn compute_done_flash_progress(
+    run_state: ProjectRunState,
+    is_selected: bool,
+    unseen_done: bool,
+    elapsed: f32,
+) -> Option<f32> {
+    if run_state != ProjectRunState::Done {
+        return None;
+    }
+    if unseen_done && !is_selected {
+        let phase = elapsed.max(0.0) % 1.9;
+        return (phase < 1.25).then_some(phase / 1.25);
+    }
+    (0.0..1.25).contains(&elapsed).then_some(elapsed / 1.25)
 }
 
 fn paint_done_card_glow(
@@ -1037,6 +1074,7 @@ mod tests {
                 .show(ui, |ui| {
                     ui.set_max_width(ui.available_width());
                     let empty_metas = HashMap::new();
+                    let empty_unseen = HashSet::new();
                     show_sidebar(
                         ui,
                         Locale::En,
@@ -1047,6 +1085,7 @@ mod tests {
                         &empty_metas,
                         &terminals,
                         GlowAnimationMode::Eco,
+                        &empty_unseen,
                     );
                 });
             measured_width = resp.response.rect.width();
@@ -1098,6 +1137,7 @@ mod tests {
                         )
                         .show(ui, |ui| {
                             ui.set_max_width(ui.available_width());
+                            let empty_unseen = HashSet::new();
                             action = show_sidebar(
                                 ui,
                                 Locale::En,
@@ -1108,6 +1148,7 @@ mod tests {
                                 &empty_metas,
                                 &terminals,
                                 GlowAnimationMode::Off,
+                                &empty_unseen,
                             );
                         });
                 },
@@ -1178,6 +1219,30 @@ mod tests {
             }
         }
         assert_eq!(payload.as_deref(), Some(&target_path));
+    }
+
+    #[test]
+    fn done_flash_progress_loops_for_unseen_done_and_stops_when_selected() {
+        // Inactive unseen-done project loops every 1.9s (1.25s sheen + 0.65s pause).
+        assert!(compute_done_flash_progress(ProjectRunState::Done, false, true, 0.5).is_some());
+        assert_eq!(
+            compute_done_flash_progress(ProjectRunState::Done, false, true, 1.5),
+            None
+        );
+        let second_cycle =
+            compute_done_flash_progress(ProjectRunState::Done, false, true, 2.4).unwrap();
+        assert!(second_cycle > 0.3 && second_cycle < 0.5);
+
+        // Once selected (active), looping stops after the initial 1.25s flash.
+        assert_eq!(
+            compute_done_flash_progress(ProjectRunState::Done, true, true, 2.4),
+            None
+        );
+        // Non-Done state never flashes.
+        assert_eq!(
+            compute_done_flash_progress(ProjectRunState::Running, false, true, 0.5),
+            None
+        );
     }
 
     #[test]

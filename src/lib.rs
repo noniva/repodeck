@@ -6,3 +6,4 @@ pub mod projects;
 pub mod state;
 pub mod terminal;
 pub mod ui;
+pub mod web_preview;

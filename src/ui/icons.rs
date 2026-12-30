@@ -43,6 +43,7 @@ pub enum Icon {
     Plus,
     MoreVertical,
     History,
+    Crosshair,
 }
 
 pub fn draw_brand_logo(ui: &mut Ui, size: f32) {
@@ -477,6 +478,13 @@ pub fn paint_icon(p: &egui::Painter, r: Rect, icon: Icon, color: Color32) {
             p.line_segment([pt(0.36, 0.32), tip], s);
             p.line_segment([pt(0.5, 0.5), pt(0.5, 0.3)], s);
             p.line_segment([pt(0.5, 0.5), pt(0.66, 0.58)], s);
+        }
+        Icon::Crosshair => {
+            p.circle_stroke(pt(0.5, 0.5), w * 0.28, s);
+            p.line_segment([pt(0.5, 0.1), pt(0.5, 0.28)], s);
+            p.line_segment([pt(0.5, 0.72), pt(0.5, 0.9)], s);
+            p.line_segment([pt(0.1, 0.5), pt(0.28, 0.5)], s);
+            p.line_segment([pt(0.72, 0.5), pt(0.9, 0.5)], s);
         }
     }
 }
