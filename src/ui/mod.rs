@@ -22,7 +22,7 @@ use crate::state::{
 };
 use crate::terminal::{DockStatus, ProjectRunState, TerminalManager};
 use crate::ui::dock_icon::{
-    apply_dock_status, finished_running_projects, request_dock_attention_critical,
+    apply_dock_status_frame, collect_attention_events, request_dock_attention_critical,
 };
 use crate::ui::explorer_pane::{remap_path, ExplorerAction, ExplorerState};
 use crate::ui::history_pane::{show_history_pane, HistoryAction};
@@ -109,6 +109,8 @@ pub struct RepoDeckApp {
     docked_preview_active: bool,
     pre_expand_term_w: Option<f32>,
     last_dock_status: DockStatus,
+    dock_anim_step: usize,
+    last_dock_anim_tick: Instant,
     last_project_run_states: HashMap<i64, ProjectRunState>,
     unseen_done_projects: HashSet<i64>,
     status_note: Option<String>,
@@ -189,6 +191,8 @@ impl RepoDeckApp {
             docked_preview_active: false,
             pre_expand_term_w: None,
             last_dock_status: DockStatus::None,
+            dock_anim_step: 0,
+            last_dock_anim_tick: Instant::now(),
             last_project_run_states: HashMap::new(),
             unseen_done_projects: HashSet::new(),
             status_note: None,
@@ -1060,9 +1064,20 @@ impl RepoDeckApp {
         let dock_status = self.terminals.dock_status(now);
         if dock_status != self.last_dock_status {
             self.last_dock_status = dock_status;
-            apply_dock_status(dock_status);
+            self.dock_anim_step = 0;
+            self.last_dock_anim_tick = now;
+            apply_dock_status_frame(dock_status, 0);
+        } else if dock_status == DockStatus::Waiting
+            && self.settings.light_animations != GlowAnimationMode::Off
+        {
+            if self.last_dock_anim_tick.elapsed() >= Duration::from_millis(350) {
+                self.dock_anim_step = (self.dock_anim_step + 1) % 4;
+                self.last_dock_anim_tick = now;
+                apply_dock_status_frame(DockStatus::Waiting, self.dock_anim_step);
+            }
+            ctx.request_repaint_after(Duration::from_millis(350));
         }
-        let finished = finished_running_projects(
+        let events = collect_attention_events(
             &mut self.last_project_run_states,
             self.terminals.project_run_states(now),
         );
@@ -1070,12 +1085,12 @@ impl RepoDeckApp {
             self.selected_id != Some(*id)
                 && self.last_project_run_states.get(id) == Some(&ProjectRunState::Done)
         });
-        for pid in &finished {
+        for pid in &events.finished_done {
             if self.selected_id != Some(*pid) {
                 self.unseen_done_projects.insert(*pid);
             }
         }
-        if !finished.is_empty() {
+        if !events.finished_done.is_empty() || !events.started_waiting.is_empty() {
             request_dock_attention_critical();
         }
     }

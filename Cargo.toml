@@ -1,6 +1,6 @@
 [package]
 name = "repodeck"
-version = "0.2.11"
+version = "0.2.12"
 edition = "2021"
 description = "Lightweight native Rust desktop workbench for managing local repositories, rich file previews, and multi-session AI terminals."
 license = "MIT"

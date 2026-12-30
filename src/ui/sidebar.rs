@@ -274,7 +274,7 @@ fn project_row(
     match light_animations {
         GlowAnimationMode::Off => {}
         GlowAnimationMode::Eco => {
-            if unseen_done {
+            if run_state == ProjectRunState::Waiting || unseen_done {
                 ui.ctx().request_repaint_after(Duration::from_millis(120));
             } else if done_flash_progress.is_some() {
                 ui.ctx().request_repaint_after(Duration::from_millis(50));
@@ -284,7 +284,10 @@ fn project_row(
             }
         }
         GlowAnimationMode::Full => {
-            if unseen_done || done_flash_progress.is_some() {
+            if run_state == ProjectRunState::Waiting
+                || unseen_done
+                || done_flash_progress.is_some()
+            {
                 ui.ctx().request_repaint_after(Duration::from_millis(50));
             } else if run_state == ProjectRunState::Running {
                 ui.ctx().request_repaint_after(Duration::from_millis(100));
@@ -515,6 +518,12 @@ fn project_row(
                                 Color32::from_rgba_unmultiplied(245, 184, 58, 95),
                                 TextKey::StatusRunning,
                             ),
+                            ProjectRunState::Waiting => (
+                                STATUS_ROSE,
+                                Color32::from_rgba_unmultiplied(244, 63, 94, 34),
+                                Color32::from_rgba_unmultiplied(244, 63, 94, 115),
+                                TextKey::StatusWaiting,
+                            ),
                             ProjectRunState::Done => (
                                 ACCENT_TEAL,
                                 Color32::from_rgba_unmultiplied(45, 212, 191, 24),
@@ -526,7 +535,19 @@ fn project_row(
                         let (dot_col, ring_progress) = match light_animations {
                             GlowAnimationMode::Off => (dot_base, None),
                             GlowAnimationMode::Eco => {
-                                if run_state == ProjectRunState::Running {
+                                if run_state == ProjectRunState::Waiting {
+                                    let pulse = ((now_t * 3.6).sin() * 0.5 + 0.5) as f32;
+                                    let a = (95.0 + pulse * 160.0) as u8;
+                                    (
+                                        Color32::from_rgba_unmultiplied(
+                                            dot_base.r(),
+                                            dot_base.g(),
+                                            dot_base.b(),
+                                            a,
+                                        ),
+                                        Some(pulse * 0.95),
+                                    )
+                                } else if run_state == ProjectRunState::Running {
                                     let pulse = ((now_t * 2.4).sin() * 0.5 + 0.5) as f32;
                                     let a = (75.0 + pulse * 180.0) as u8;
                                     (
@@ -545,7 +566,19 @@ fn project_row(
                                 }
                             }
                             GlowAnimationMode::Full => {
-                                if run_state == ProjectRunState::Running {
+                                if run_state == ProjectRunState::Waiting {
+                                    let pulse = ((now_t * 4.8).sin() * 0.5 + 0.5) as f32;
+                                    let a = (175.0 + pulse * 80.0) as u8;
+                                    (
+                                        Color32::from_rgba_unmultiplied(
+                                            dot_base.r(),
+                                            dot_base.g(),
+                                            dot_base.b(),
+                                            a,
+                                        ),
+                                        Some((now_t * 1.4).fract() as f32),
+                                    )
+                                } else if run_state == ProjectRunState::Running {
                                     let pulse = ((now_t * 4.2).sin() * 0.5 + 0.5) as f32;
                                     let a = (175.0 + pulse * 80.0) as u8;
                                     (
@@ -731,6 +764,18 @@ fn project_row(
                 }
             }
         },
+        ProjectRunState::Waiting => {
+            if light_animations == GlowAnimationMode::Off {
+                ui.painter().rect_stroke(
+                    inner.response.rect,
+                    CornerRadius::same(9),
+                    Stroke::new(1.5, STATUS_ROSE),
+                    egui::StrokeKind::Inside,
+                );
+            } else {
+                paint_waiting_card_glow(ui.painter(), inner.response.rect, now_t, is_selected);
+            }
+        }
         ProjectRunState::Done => {
             if light_animations == GlowAnimationMode::Off && unseen_done {
                 ui.painter().rect_stroke(
@@ -762,6 +807,53 @@ fn project_row(
     ui.data_mut(|d| d.insert_temp(inner_id, is_hovered));
     ui.add_space(4.0);
     action
+}
+
+fn paint_waiting_card_glow(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    now_t: f64,
+    is_selected: bool,
+) {
+    let pulse = ((now_t * 3.6).sin() * 0.5 + 0.5) as f32;
+    let wash_a = (pulse * if is_selected { 24.0 } else { 32.0 }) as u8;
+    if wash_a > 0 {
+        painter.rect_filled(
+            rect.shrink(1.0),
+            CornerRadius::same(8),
+            Color32::from_rgba_unmultiplied(STATUS_ROSE.r(), STATUS_ROSE.g(), STATUS_ROSE.b(), wash_a),
+        );
+    }
+    let border_a = (65.0 + pulse * 185.0) as u8;
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(9),
+        Stroke::new(
+            1.3 + pulse * 0.8,
+            Color32::from_rgba_unmultiplied(
+                STATUS_ROSE.r(),
+                STATUS_ROSE.g(),
+                STATUS_ROSE.b(),
+                border_a,
+            ),
+        ),
+        egui::StrokeKind::Inside,
+    );
+    let halo_a = (18.0 + pulse * 82.0) as u8;
+    painter.rect_stroke(
+        rect.expand(1.5),
+        CornerRadius::same(10),
+        Stroke::new(
+            2.0,
+            Color32::from_rgba_unmultiplied(
+                STATUS_ROSE.r(),
+                STATUS_ROSE.g(),
+                STATUS_ROSE.b(),
+                halo_a,
+            ),
+        ),
+        egui::StrokeKind::Outside,
+    );
 }
 
 fn paint_running_breathing_glow(

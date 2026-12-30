@@ -114,9 +114,17 @@ fn partial_prefix_len(buf: &[u8], pattern: &[u8]) -> usize {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentActivity {
+    Running,
+    Waiting,
+    Idle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProjectRunState {
     None,
     Running,
+    Waiting,
     Done,
 }
 
@@ -124,6 +132,7 @@ pub enum ProjectRunState {
 pub enum DockStatus {
     None,
     Running,
+    Waiting,
     AllDone,
 }
 
@@ -244,8 +253,8 @@ pub struct TerminalSession {
     pub custom_title: Option<String>,
     pub has_unread_output: bool,
     pub last_output_at: Option<Instant>,
-    /// Ground-truth busy state from agent metadata (e.g. `agy` conversation_summaries.db).
-    pub agent_busy: Option<bool>,
+    /// Ground-truth activity state from agent metadata (e.g. `agy` conversation_summaries.db).
+    pub agent_state: Option<AgentActivity>,
     known_agy_ids: HashSet<String>,
     pub alive: bool,
     pub exit_code: Option<i32>,
@@ -433,6 +442,7 @@ fn detect_new_agy_conversation_id(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AgySessionStatus {
     Busy,
+    Waiting,
     Idle,
     InvalidSubagent,
 }
@@ -468,16 +478,44 @@ fn read_agy_status_map(
                 out.insert(id.to_string(), AgySessionStatus::InvalidSubagent);
                 continue;
             }
-            let mut busy = killed == 0
-                && (has_waiting_steps != 0
-                    || matches!(
-                        status.as_str(),
-                        "CASCADE_RUN_STATUS_RUNNING"
-                            | "CASCADE_RUN_STATUS_BUSY"
-                            | "CASCADE_RUN_STATUS_CANCELING"
-                    ));
-            if killed == 0 && !busy {
-                // Parent can sit at IDLE while waiting on a still-running descendant subagent.
+            if killed != 0 {
+                out.insert(id.to_string(), AgySessionStatus::Idle);
+                continue;
+            }
+            if has_waiting_steps != 0 {
+                out.insert(id.to_string(), AgySessionStatus::Waiting);
+                continue;
+            }
+            // Parent can sit at IDLE/RUNNING while a descendant subagent waits on user approval.
+            let has_waiting_descendant = conn
+                .query_row(
+                    "WITH RECURSIVE descendants(id) AS (
+                        SELECT conversation_id FROM conversation_summaries
+                        WHERE parent_conversation_id = ?1 AND killed = 0
+                        UNION
+                        SELECT c.conversation_id FROM conversation_summaries c
+                        JOIN descendants d ON c.parent_conversation_id = d.id
+                        WHERE c.killed = 0
+                    )
+                    SELECT 1 FROM descendants d
+                    JOIN conversation_summaries c ON c.conversation_id = d.id
+                    WHERE c.has_waiting_steps != 0
+                    LIMIT 1",
+                    [id],
+                    |_| Ok(()),
+                )
+                .is_ok();
+            if has_waiting_descendant {
+                out.insert(id.to_string(), AgySessionStatus::Waiting);
+                continue;
+            }
+            let mut busy = matches!(
+                status.as_str(),
+                "CASCADE_RUN_STATUS_RUNNING"
+                    | "CASCADE_RUN_STATUS_BUSY"
+                    | "CASCADE_RUN_STATUS_CANCELING"
+            );
+            if !busy {
                 let has_busy_descendant = conn
                     .query_row(
                         "WITH RECURSIVE descendants(id) AS (
@@ -490,12 +528,11 @@ fn read_agy_status_map(
                         )
                         SELECT 1 FROM descendants d
                         JOIN conversation_summaries c ON c.conversation_id = d.id
-                        WHERE c.has_waiting_steps != 0
-                           OR c.status IN (
-                               'CASCADE_RUN_STATUS_RUNNING',
-                               'CASCADE_RUN_STATUS_BUSY',
-                               'CASCADE_RUN_STATUS_CANCELING'
-                           )
+                        WHERE c.status IN (
+                            'CASCADE_RUN_STATUS_RUNNING',
+                            'CASCADE_RUN_STATUS_BUSY',
+                            'CASCADE_RUN_STATUS_CANCELING'
+                        )
                         LIMIT 1",
                         [id],
                         |_| Ok(()),
@@ -514,6 +551,29 @@ fn read_agy_status_map(
         }
     }
     out
+}
+
+/// Tail-screen heuristic for non-`agy` AI CLIs when output goes quiet on an approval prompt.
+pub(crate) fn screen_looks_waiting_for_input(screen_text: &str) -> bool {
+    const PATTERNS: &[&str] = &[
+        "do you want to proceed",
+        "allow once",
+        "allow always",
+        "approve this",
+        "esc to cancel",
+        "(y/n)",
+        "[y/n]",
+        "yes, allow",
+    ];
+    let tail: Vec<String> = screen_text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(6)
+        .map(|l| l.to_ascii_lowercase())
+        .collect();
+    tail.iter().any(|line| PATTERNS.iter().any(|p| line.contains(p)))
 }
 
 fn build_shell_command(
@@ -737,7 +797,7 @@ impl TerminalSession {
             custom_title: None,
             has_unread_output: false,
             last_output_at: None,
-            agent_busy: None,
+            agent_state: None,
             known_agy_ids,
             alive: true,
             exit_code: None,
@@ -965,7 +1025,7 @@ impl TerminalManager {
                 continue;
             }
             let can_rebind = sess.external_session_id.is_some()
-                && sess.agent_busy == Some(false)
+                && sess.agent_state == Some(AgentActivity::Idle)
                 && agy_counts.get(&sess.project_id).copied() == Some(1);
             if sess.external_session_id.is_some() && !can_rebind {
                 continue;
@@ -979,7 +1039,7 @@ impl TerminalManager {
             ) {
                 if let Some(old) = sess.external_session_id.replace(found.clone()) {
                     sess.known_agy_ids.insert(old);
-                    sess.agent_busy = None;
+                    sess.agent_state = None;
                 }
                 claimed.insert(found);
                 changed = true;
@@ -1009,12 +1069,19 @@ impl TerminalManager {
                 if let Some(sid) = sess.external_session_id.as_deref() {
                     if let Some(&status) = status_map.get(sid) {
                         match status {
-                            AgySessionStatus::Busy => sess.agent_busy = Some(true),
-                            AgySessionStatus::Idle => sess.agent_busy = Some(false),
+                            AgySessionStatus::Busy => {
+                                sess.agent_state = Some(AgentActivity::Running);
+                            }
+                            AgySessionStatus::Waiting => {
+                                sess.agent_state = Some(AgentActivity::Waiting);
+                            }
+                            AgySessionStatus::Idle => {
+                                sess.agent_state = Some(AgentActivity::Idle);
+                            }
                             AgySessionStatus::InvalidSubagent => {
                                 // Heal tabs that previously latched onto a subagent conversation DB.
                                 sess.external_session_id = None;
-                                sess.agent_busy = None;
+                                sess.agent_state = None;
                                 session_id_cleared = true;
                             }
                         }
@@ -1047,6 +1114,7 @@ impl TerminalManager {
     }
 
     pub fn project_run_state(&self, project_id: i64, now: Instant) -> ProjectRunState {
+        let mut any_running = false;
         let mut any_done_or_exited = false;
         for s in &self.sessions {
             if s.project_id != project_id {
@@ -1056,24 +1124,35 @@ impl TerminalManager {
                 any_done_or_exited = true;
                 continue;
             }
-            match s.agent_busy {
-                Some(true) => return ProjectRunState::Running,
-                Some(false) => {
+            match s.agent_state {
+                Some(AgentActivity::Waiting) => return ProjectRunState::Waiting,
+                Some(AgentActivity::Running) => {
+                    any_running = true;
+                }
+                Some(AgentActivity::Idle) => {
                     any_done_or_exited = true;
                 }
                 None => {
-                    if s.last_output_at
-                        .is_some_and(|t| now.duration_since(t) < RUNNING_QUIET_WINDOW)
-                    {
-                        return ProjectRunState::Running;
-                    }
-                    if s.last_output_at.is_some() {
-                        any_done_or_exited = true;
+                    if let Some(last) = s.last_output_at {
+                        let elapsed = now.duration_since(last);
+                        if elapsed >= Duration::from_secs(2)
+                            && s.agent_id != "shell"
+                            && screen_looks_waiting_for_input(&s.parser.screen().contents())
+                        {
+                            return ProjectRunState::Waiting;
+                        }
+                        if elapsed < RUNNING_QUIET_WINDOW {
+                            any_running = true;
+                        } else {
+                            any_done_or_exited = true;
+                        }
                     }
                 }
             }
         }
-        if any_done_or_exited {
+        if any_running {
+            ProjectRunState::Running
+        } else if any_done_or_exited {
             ProjectRunState::Done
         } else {
             ProjectRunState::None
@@ -1095,6 +1174,7 @@ impl TerminalManager {
     }
 
     pub fn dock_status(&self, now: Instant) -> DockStatus {
+        let mut any_running = false;
         let mut any_done = false;
         for (i, s) in self.sessions.iter().enumerate() {
             if self.sessions[..i]
@@ -1104,12 +1184,15 @@ impl TerminalManager {
                 continue;
             }
             match self.project_run_state(s.project_id, now) {
-                ProjectRunState::Running => return DockStatus::Running,
+                ProjectRunState::Waiting => return DockStatus::Waiting,
+                ProjectRunState::Running => any_running = true,
                 ProjectRunState::Done => any_done = true,
                 ProjectRunState::None => {}
             }
         }
-        if any_done {
+        if any_running {
+            DockStatus::Running
+        } else if any_done {
             DockStatus::AllDone
         } else {
             DockStatus::None
@@ -1372,17 +1455,21 @@ mod tests {
 
         let sess = mgr.get_mut(sid).unwrap();
         sess.last_output_at = None;
-        sess.agent_busy = Some(true);
+        sess.agent_state = Some(AgentActivity::Running);
         assert_eq!(mgr.project_run_state(1, now), ProjectRunState::Running);
 
         let sess = mgr.get_mut(sid).unwrap();
+        sess.agent_state = Some(AgentActivity::Waiting);
+        assert_eq!(mgr.project_run_state(1, now), ProjectRunState::Waiting);
+
+        let sess = mgr.get_mut(sid).unwrap();
         sess.last_output_at = Some(now);
-        sess.agent_busy = Some(false);
+        sess.agent_state = Some(AgentActivity::Idle);
         assert_eq!(mgr.project_run_state(1, now), ProjectRunState::Done);
 
         let sess = mgr.get_mut(sid).unwrap();
         sess.last_output_at = None;
-        sess.agent_busy = None;
+        sess.agent_state = None;
         sess.alive = false;
         assert_eq!(mgr.project_run_state(1, now), ProjectRunState::Done);
         mgr.close(sid);
@@ -1403,19 +1490,38 @@ mod tests {
             .unwrap();
         assert_eq!(mgr.dock_status(now), DockStatus::None);
 
-        mgr.get_mut(p1).unwrap().agent_busy = Some(false);
+        mgr.get_mut(p1).unwrap().agent_state = Some(AgentActivity::Idle);
         assert_eq!(mgr.dock_status(now), DockStatus::AllDone);
 
         // Any running project keeps the dock icon in Running even when others are Done.
-        mgr.get_mut(p2).unwrap().agent_busy = Some(true);
+        mgr.get_mut(p2).unwrap().agent_state = Some(AgentActivity::Running);
         assert_eq!(mgr.dock_status(now), DockStatus::Running);
 
-        mgr.get_mut(p2).unwrap().agent_busy = Some(false);
+        // Waiting takes priority over Running and Done.
+        mgr.get_mut(p1).unwrap().agent_state = Some(AgentActivity::Waiting);
+        assert_eq!(mgr.dock_status(now), DockStatus::Waiting);
+
+        mgr.get_mut(p1).unwrap().agent_state = Some(AgentActivity::Idle);
+        mgr.get_mut(p2).unwrap().agent_state = Some(AgentActivity::Idle);
         assert_eq!(mgr.dock_status(now), DockStatus::AllDone);
 
         mgr.close(p1);
         mgr.close(p2);
         assert_eq!(mgr.dock_status(now), DockStatus::None);
+    }
+
+    #[test]
+    fn detects_cli_waiting_prompts_without_false_positives() {
+        assert!(screen_looks_waiting_for_input(
+            "Running command...\nDo you want to proceed?\n> 1. Yes  2. No"
+        ));
+        assert!(screen_looks_waiting_for_input(
+            "Allow once / Allow always / Esc to cancel"
+        ));
+        assert!(screen_looks_waiting_for_input("Continue? [y/N]"));
+        assert!(!screen_looks_waiting_for_input(
+            "cargo build finished successfully\nuser@host ~ $"
+        ));
     }
 
     #[test]
@@ -1441,6 +1547,8 @@ mod tests {
             INSERT INTO conversation_summaries VALUES ('parent_wait', 'CASCADE_RUN_STATUS_IDLE', 1, 0, 0, '', 0);
             INSERT INTO conversation_summaries VALUES ('mid_idle', 'CASCADE_RUN_STATUS_IDLE', 1, 0, 0, 'parent_wait', 1);
             INSERT INTO conversation_summaries VALUES ('grandchild_run', 'CASCADE_RUN_STATUS_RUNNING', 1, 0, 0, 'mid_idle', 1);
+            INSERT INTO conversation_summaries VALUES ('parent_waiting_child', 'CASCADE_RUN_STATUS_RUNNING', 1, 0, 0, '', 0);
+            INSERT INTO conversation_summaries VALUES ('child_waiting', 'CASCADE_RUN_STATUS_RUNNING', 1, 1, 0, 'parent_waiting_child', 1);
             INSERT INTO conversation_summaries VALUES ('parent_dead_child', 'CASCADE_RUN_STATUS_IDLE', 1, 0, 0, '', 0);
             INSERT INTO conversation_summaries VALUES ('child_dead', 'CASCADE_RUN_STATUS_RUNNING', 1, 0, 1, 'parent_dead_child', 1);",
         )
@@ -1454,16 +1562,21 @@ mod tests {
                 "dead",
                 "sub",
                 "parent_wait",
+                "parent_waiting_child",
                 "parent_dead_child",
                 "missing",
             ],
         );
         assert_eq!(map.get("run"), Some(&AgySessionStatus::Busy));
-        assert_eq!(map.get("wait"), Some(&AgySessionStatus::Busy));
+        assert_eq!(map.get("wait"), Some(&AgySessionStatus::Waiting));
         assert_eq!(map.get("idle_sub"), Some(&AgySessionStatus::Idle));
         assert_eq!(map.get("dead"), Some(&AgySessionStatus::Idle));
         assert_eq!(map.get("sub"), Some(&AgySessionStatus::InvalidSubagent));
         assert_eq!(map.get("parent_wait"), Some(&AgySessionStatus::Busy));
+        assert_eq!(
+            map.get("parent_waiting_child"),
+            Some(&AgySessionStatus::Waiting)
+        );
         assert_eq!(map.get("parent_dead_child"), Some(&AgySessionStatus::Idle));
         assert_eq!(map.get("missing"), None);
     }
@@ -1518,7 +1631,7 @@ mod tests {
             sess.agent_id = "agy".into();
             sess.external_session_id = Some(old_id.into());
             sess.known_agy_ids = HashSet::from([old_id.into(), older_id.into()]);
-            sess.agent_busy = Some(true);
+            sess.agent_state = Some(AgentActivity::Running);
         }
 
         // Busy tab must stay bound to the active conversation.
@@ -1530,21 +1643,21 @@ mod tests {
 
         // Two agy tabs on the same project must not steal a new conversation from each other.
         let s2 = mgr.spawn_session(1, "proj", &proj, "shell", None).unwrap();
-        mgr.get_mut(s1).unwrap().agent_busy = Some(false);
+        mgr.get_mut(s1).unwrap().agent_state = Some(AgentActivity::Idle);
         {
             let sess2 = mgr.get_mut(s2).unwrap();
             sess2.agent_id = "agy".into();
             sess2.external_session_id = Some("other-id".into());
-            sess2.agent_busy = Some(false);
+            sess2.agent_state = Some(AgentActivity::Idle);
         }
         assert!(!mgr.detect_new_session_ids_at(&conv_dir, &summaries));
         mgr.close(s2);
 
-        // Idle single agy tab rebinds cleanly and resets agent_busy for immediate re-read.
+        // Idle single agy tab rebinds cleanly and resets agent_state for immediate re-read.
         assert!(mgr.detect_new_session_ids_at(&conv_dir, &summaries));
         let sess = mgr.get(s1).unwrap();
         assert_eq!(sess.external_session_id.as_deref(), Some(new_id));
-        assert_eq!(sess.agent_busy, None);
+        assert_eq!(sess.agent_state, None);
         assert!(sess.known_agy_ids.contains(old_id));
         mgr.close(s1);
     }

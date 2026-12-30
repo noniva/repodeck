@@ -39,6 +39,7 @@ pub enum TextKey {
     Delete,
     Cancel,
     StatusRunning,
+    StatusWaiting,
     StatusDone,
     PinTab,
     UnpinTab,
@@ -144,6 +145,8 @@ pub fn tr(locale: Locale, key: TextKey) -> &'static str {
         (Locale::Th, TextKey::Cancel) => "ยกเลิก",
         (Locale::En, TextKey::StatusRunning) => "Running",
         (Locale::Th, TextKey::StatusRunning) => "กำลังรัน",
+        (Locale::En, TextKey::StatusWaiting) => "Waiting",
+        (Locale::Th, TextKey::StatusWaiting) => "รอคำตอบ",
         (Locale::En, TextKey::StatusDone) => "Done",
         (Locale::Th, TextKey::StatusDone) => "จบแล้ว",
         (Locale::En, TextKey::PinTab) => "Pin file tab",
@@ -255,6 +258,7 @@ mod tests {
                 TextKey::ViewportDesktop,
                 TextKey::ViewportMobile,
                 TextKey::WebUrlPlaceholder,
+                TextKey::StatusWaiting,
             ] {
                 assert!(!tr(locale, key).trim().is_empty());
             }

@@ -2,12 +2,18 @@ use crate::terminal::{DockStatus, ProjectRunState};
 use image::{ImageFormat, RgbaImage};
 use std::collections::HashMap;
 use std::io::Cursor;
+use std::sync::OnceLock;
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../assets/app-icon.png");
 
 const OBSIDIAN: [f32; 3] = [11.0, 13.0, 19.0];
+const WAITING_PULSE_PHASES: [f32; 4] = [0.0, 0.5, 1.0, 0.5];
 
 pub fn render_dock_icon_rgba(status: DockStatus) -> Option<RgbaImage> {
+    render_dock_icon_rgba_phase(status, 0.0)
+}
+
+pub fn render_dock_icon_rgba_phase(status: DockStatus, pulse: f32) -> Option<RgbaImage> {
     let mut img = image::load_from_memory_with_format(APP_ICON_PNG, ImageFormat::Png)
         .ok()?
         .into_rgba8();
@@ -15,17 +21,27 @@ pub fn render_dock_icon_rgba(status: DockStatus) -> Option<RgbaImage> {
         return Some(img);
     }
 
+    let p = pulse.clamp(0.0, 1.0);
     let (w, h) = img.dimensions();
     let s = w.min(h) as f32 / 256.0;
     let cx = w as f32 * 0.805;
     let cy = h as f32 * 0.195;
-    let outer_r = 44.0 * s;
-    let inner_r = 36.5 * s;
+    let outer_r = if status == DockStatus::Waiting {
+        (43.5 + p * 3.0) * s
+    } else {
+        44.0 * s
+    };
+    let inner_r = if status == DockStatus::Waiting {
+        (36.0 + p * 2.5) * s
+    } else {
+        36.5 * s
+    };
+    let halo_r = outer_r + (6.0 + p * 10.0) * s;
 
-    let x0 = (cx - outer_r - 10.0 * s).floor().max(0.0) as u32;
-    let y0 = (cy - outer_r - 8.0 * s).floor().max(0.0) as u32;
-    let x1 = (cx + outer_r + 10.0 * s).ceil().min(w as f32) as u32;
-    let y1 = (cy + outer_r + 12.0 * s).ceil().min(h as f32) as u32;
+    let x0 = (cx - halo_r - 6.0 * s).floor().max(0.0) as u32;
+    let y0 = (cy - halo_r - 6.0 * s).floor().max(0.0) as u32;
+    let x1 = (cx + halo_r + 6.0 * s).ceil().min(w as f32) as u32;
+    let y1 = (cy + halo_r + 6.0 * s).ceil().min(h as f32) as u32;
 
     for y in y0..y1 {
         for x in x0..x1 {
@@ -35,6 +51,12 @@ pub fn render_dock_icon_rgba(status: DockStatus) -> Option<RgbaImage> {
             let dy = py - cy;
             let dist = (dx * dx + dy * dy).sqrt();
             let px_out = &mut img.get_pixel_mut(x, y).0;
+
+            if status == DockStatus::Waiting && dist > outer_r - 1.0 && dist < halo_r {
+                let falloff = (1.0 - (dist - outer_r) / (halo_r - outer_r)).clamp(0.0, 1.0);
+                let glow_a = falloff * falloff * (0.28 + p * 0.55);
+                blend_over(px_out, [255.0, 92.0, 138.0], glow_a);
+            }
 
             // Soft drop shadow beneath the badge for separation from the squircle edge.
             let sdist = (dx * dx + (dy - 3.0 * s).powi(2)).sqrt();
@@ -54,6 +76,10 @@ pub fn render_dock_icon_rgba(status: DockStatus) -> Option<RgbaImage> {
                 let t = ((dy + inner_r) / (2.0 * inner_r)).clamp(0.0, 1.0);
                 let fill = match status {
                     DockStatus::Running => lerp_rgb([252.0, 206.0, 96.0], [234.0, 158.0, 34.0], t),
+                    DockStatus::Waiting => {
+                        let base = lerp_rgb([255.0, 118.0, 152.0], [225.0, 56.0, 108.0], t);
+                        lerp_rgb(base, [255.0, 198.0, 214.0], p * 0.28)
+                    }
                     DockStatus::AllDone => lerp_rgb([82.0, 232.0, 210.0], [28.0, 186.0, 168.0], t),
                     DockStatus::None => unreachable!(),
                 };
@@ -72,6 +98,11 @@ pub fn render_dock_icon_rgba(status: DockStatus) -> Option<RgbaImage> {
                         (15.0 * s, 0.0),
                         3.0 * s,
                     ),
+                    DockStatus::Waiting => {
+                        let bar = sd_segment((dx, dy), (0.0, -15.5 * s), (0.0, 2.5 * s)) - 4.6 * s;
+                        let dot = (dx * dx + (dy - 14.5 * s).powi(2)).sqrt() - 4.8 * s;
+                        bar.min(dot)
+                    }
                     DockStatus::AllDone => {
                         let d1 = sd_segment((dx, dy), (-15.0 * s, 1.0 * s), (-4.5 * s, 12.0 * s));
                         let d2 = sd_segment((dx, dy), (-4.5 * s, 12.0 * s), (16.5 * s, -11.5 * s));
@@ -88,18 +119,37 @@ pub fn render_dock_icon_rgba(status: DockStatus) -> Option<RgbaImage> {
     Some(img)
 }
 
-pub fn render_dock_icon_png(status: DockStatus) -> Option<Vec<u8>> {
-    if status == DockStatus::None {
-        return Some(APP_ICON_PNG.to_vec());
-    }
-    let img = render_dock_icon_rgba(status)?;
+fn encode_rgba_png(img: &RgbaImage) -> Option<Vec<u8>> {
     let mut buf = Cursor::new(Vec::new());
     img.write_to(&mut buf, ImageFormat::Png).ok()?;
     Some(buf.into_inner())
 }
 
-#[cfg(target_os = "macos")]
+pub fn render_dock_icon_png(status: DockStatus) -> Option<Vec<u8>> {
+    if status == DockStatus::None {
+        return Some(APP_ICON_PNG.to_vec());
+    }
+    let img = render_dock_icon_rgba(status)?;
+    encode_rgba_png(&img)
+}
+
+fn waiting_dock_frame_png(frame_idx: usize) -> Option<&'static [u8]> {
+    static CACHE: OnceLock<[Option<Vec<u8>>; 4]> = OnceLock::new();
+    let frames = CACHE.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let img = render_dock_icon_rgba_phase(DockStatus::Waiting, WAITING_PULSE_PHASES[i])?;
+            encode_rgba_png(&img)
+        })
+    });
+    frames[frame_idx % frames.len()].as_deref()
+}
+
 pub fn apply_dock_status(status: DockStatus) {
+    apply_dock_status_frame(status, 0);
+}
+
+#[cfg(target_os = "macos")]
+pub fn apply_dock_status_frame(status: DockStatus, frame_idx: usize) {
     use objc2::AnyThread;
     use objc2_app_kit::{NSApplication, NSImage};
     use objc2_foundation::{MainThreadMarker, NSData};
@@ -107,10 +157,20 @@ pub fn apply_dock_status(status: DockStatus) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
-    let Some(png) = render_dock_icon_png(status) else {
-        return;
+    let owned;
+    let png: &[u8] = if status == DockStatus::Waiting {
+        let Some(cached) = waiting_dock_frame_png(frame_idx) else {
+            return;
+        };
+        cached
+    } else {
+        let Some(bytes) = render_dock_icon_png(status) else {
+            return;
+        };
+        owned = bytes;
+        &owned
     };
-    let data = NSData::with_bytes(&png);
+    let data = NSData::with_bytes(png);
     let Some(img) = NSImage::initWithData(NSImage::alloc(), &data) else {
         return;
     };
@@ -121,24 +181,39 @@ pub fn apply_dock_status(status: DockStatus) {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn apply_dock_status(_status: DockStatus) {}
+pub fn apply_dock_status_frame(_status: DockStatus, _frame_idx: usize) {}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AttentionEvents {
+    pub finished_done: Vec<i64>,
+    pub started_waiting: Vec<i64>,
+}
+
+pub fn collect_attention_events(
+    prev: &mut HashMap<i64, ProjectRunState>,
+    current: impl IntoIterator<Item = (i64, ProjectRunState)>,
+) -> AttentionEvents {
+    let mut next = HashMap::new();
+    let mut events = AttentionEvents::default();
+    for (project_id, state) in current {
+        let before = prev.get(&project_id).copied();
+        if state == ProjectRunState::Done && before == Some(ProjectRunState::Running) {
+            events.finished_done.push(project_id);
+        }
+        if state == ProjectRunState::Waiting && before != Some(ProjectRunState::Waiting) {
+            events.started_waiting.push(project_id);
+        }
+        next.insert(project_id, state);
+    }
+    *prev = next;
+    events
+}
 
 pub fn finished_running_projects(
     prev: &mut HashMap<i64, ProjectRunState>,
     current: impl IntoIterator<Item = (i64, ProjectRunState)>,
 ) -> Vec<i64> {
-    let mut next = HashMap::new();
-    let mut finished = Vec::new();
-    for (project_id, state) in current {
-        if state == ProjectRunState::Done
-            && prev.get(&project_id) == Some(&ProjectRunState::Running)
-        {
-            finished.push(project_id);
-        }
-        next.insert(project_id, state);
-    }
-    *prev = next;
-    finished
+    collect_attention_events(prev, current).finished_done
 }
 
 pub fn any_project_finished_running(
@@ -265,6 +340,40 @@ mod tests {
         assert!(render_dock_icon_png(DockStatus::AllDone)
             .unwrap()
             .starts_with(b"\x89PNG"));
+
+        let waiting0 = render_dock_icon_rgba_phase(DockStatus::Waiting, 0.0).unwrap();
+        let waiting1 = render_dock_icon_rgba_phase(DockStatus::Waiting, 1.0).unwrap();
+        assert_eq!(base.dimensions(), waiting0.dimensions());
+        let wait_px = waiting0.get_pixel(206, 26).0;
+        assert!(
+            wait_px[0] > 200 && wait_px[1] < 135,
+            "expected rose Waiting badge, got {wait_px:?}"
+        );
+        let wait_glyph = waiting0.get_pixel(206, 48).0;
+        assert!(wait_glyph[0] < 40 && wait_glyph[1] < 40 && wait_glyph[2] < 45);
+        assert_ne!(
+            waiting0.as_raw(),
+            waiting1.as_raw(),
+            "Waiting Dock pulse frames must animate distinctly"
+        );
+        assert!(waiting_dock_frame_png(0).unwrap().starts_with(b"\x89PNG"));
+    }
+
+    #[test]
+    fn detects_waiting_and_running_to_done_attention_events() {
+        let mut prev = HashMap::new();
+        let e1 = collect_attention_events(&mut prev, [(1, ProjectRunState::Waiting)]);
+        assert_eq!(e1.started_waiting, vec![1]);
+        assert!(e1.finished_done.is_empty());
+
+        // Staying Waiting must not re-bounce.
+        let e2 = collect_attention_events(&mut prev, [(1, ProjectRunState::Waiting)]);
+        assert!(e2.started_waiting.is_empty());
+
+        // Running -> Waiting bounces again.
+        let _ = collect_attention_events(&mut prev, [(1, ProjectRunState::Running)]);
+        let e3 = collect_attention_events(&mut prev, [(1, ProjectRunState::Waiting)]);
+        assert_eq!(e3.started_waiting, vec![1]);
     }
 
     #[test]
