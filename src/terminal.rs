@@ -261,6 +261,7 @@ pub struct TerminalSession {
     pub parser: vt100::Parser<TerminalCallbacks>,
     sync_buf: SyncUpdateBuffer,
     ansi_norm: AnsiNormalizer,
+    pending_restore_size: Option<(u16, u16, Instant)>,
     writer: mpsc::Sender<Vec<u8>>,
     master: Box<dyn MasterPty + Send>,
     child: Option<Box<dyn Child + Send>>,
@@ -811,6 +812,7 @@ impl TerminalSession {
             ),
             sync_buf: SyncUpdateBuffer::default(),
             ansi_norm: AnsiNormalizer::default(),
+            pending_restore_size: None,
             writer,
             master: pair.master,
             child: Some(child),
@@ -824,6 +826,12 @@ impl TerminalSession {
 
     pub fn poll(&mut self) {
         let now = Instant::now();
+        if let Some((r, c, at)) = self.pending_restore_size {
+            if now >= at {
+                self.pending_restore_size = None;
+                self.apply_size(r, c);
+            }
+        }
         let mut norm_buf = Vec::new();
         while let Ok(event) = self.rx.try_recv() {
             match event {
@@ -904,7 +912,40 @@ impl TerminalSession {
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "PTY writer closed"))
     }
 
-    pub fn resize(&mut self, rows: u16, cols: u16) {
+    pub fn has_pending_resize(&self) -> bool {
+        self.pending_restore_size.is_some()
+    }
+
+    pub fn force_redraw(&mut self) {
+        if !self.alive {
+            return;
+        }
+        let mut norm_buf = Vec::new();
+        let parser = &mut self.parser;
+        let ansi_norm = &mut self.ansi_norm;
+        self.sync_buf.flush_all(|chunk| {
+            ansi_norm.feed(chunk, &mut norm_buf);
+            if !norm_buf.is_empty() {
+                parser.process(&norm_buf);
+            }
+        });
+        ansi_norm.flush(&mut norm_buf);
+        if !norm_buf.is_empty() {
+            parser.process(&norm_buf);
+        }
+        parser.screen_mut().set_scrollback(0);
+        let (rows, cols) = if let Some((r, c, _)) = self.pending_restore_size {
+            (r, c)
+        } else {
+            let (r, c) = parser.screen().size();
+            (r.get(), c.get())
+        };
+        // Nudge by 1 column and restore 60ms later so TUIs receive a real SIGWINCH redraw.
+        self.apply_size(rows, nudged_cols(cols));
+        self.pending_restore_size = Some((rows, cols, Instant::now() + Duration::from_millis(60)));
+    }
+
+    fn apply_size(&mut self, rows: u16, cols: u16) {
         let r = nz(rows);
         let c = nz(cols);
         let current = self.parser.screen().size();
@@ -918,6 +959,23 @@ impl TerminalSession {
             pixel_width: 0,
             pixel_height: 0,
         });
+    }
+
+    pub fn resize(&mut self, rows: u16, cols: u16) {
+        if let Some((tr, tc, _)) = self.pending_restore_size.as_mut() {
+            *tr = rows;
+            *tc = cols;
+            return;
+        }
+        self.apply_size(rows, cols);
+    }
+}
+
+fn nudged_cols(cols: u16) -> u16 {
+    if cols > 20 {
+        cols - 1
+    } else {
+        cols.saturating_add(1)
     }
 }
 
@@ -1282,6 +1340,35 @@ mod tests {
         assert!(saw_marker, "expected PTY output marker in vt100 screen");
         mgr.close(id);
         assert!(mgr.sessions.is_empty());
+    }
+
+    #[test]
+    fn force_redraw_nudges_pty_size_and_restores_after_delay() {
+        let mut mgr = TerminalManager::default();
+        let cwd = std::env::temp_dir();
+        let id = mgr
+            .spawn_session(1, "tmp", &cwd, "shell", None)
+            .expect("pty spawn should succeed");
+        let session = mgr.get_mut(id).unwrap();
+        session.resize(24, 80);
+        assert_eq!(session.parser.screen().size().1.get(), 80);
+
+        session.force_redraw();
+        assert_eq!(session.parser.screen().size().0.get(), 24);
+        assert_eq!(session.parser.screen().size().1.get(), 79);
+        assert!(session.has_pending_resize());
+
+        // Per-frame layout resize while pending must update target without cancelling the nudge.
+        session.resize(24, 80);
+        assert_eq!(session.parser.screen().size().1.get(), 79);
+
+        std::thread::sleep(Duration::from_millis(70));
+        session.poll();
+        assert_eq!(session.parser.screen().size().0.get(), 24);
+        assert_eq!(session.parser.screen().size().1.get(), 80);
+        assert!(!session.has_pending_resize());
+
+        mgr.close(id);
     }
 
     #[test]

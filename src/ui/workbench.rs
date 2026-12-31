@@ -1960,6 +1960,11 @@ impl<'a> WorkbenchBehavior<'a> {
                     append_pasted_bytes(&mut outbound, &clip_text, bracketed);
                 }
             }
+            for text in crate::ui::macos_ime::take_pending_text() {
+                ime_preedit = None;
+                ui.data_mut(|d| d.remove::<String>(preedit_id));
+                outbound.extend_from_slice(text.as_bytes());
+            }
             if !outbound.is_empty() {
                 if session.parser.screen().scrollback() > 0 {
                     session.parser.screen_mut().set_scrollback(0);
@@ -2250,16 +2255,18 @@ fn handle_terminal_ime_event(
 ) {
     match ev {
         egui::ImeEvent::Preedit { text, .. } => {
-            *preedit = if text.is_empty() {
+            let cleaned = text.replace('\u{FFFC}', "");
+            *preedit = if cleaned.is_empty() {
                 None
             } else {
-                Some(text.clone())
+                Some(cleaned)
             };
         }
         egui::ImeEvent::Commit(text) => {
             *preedit = None;
-            if !text.is_empty() {
-                outbound.extend_from_slice(text.as_bytes());
+            let cleaned = crate::ui::macos_ime::sanitize_dictated_text(text);
+            if !cleaned.is_empty() {
+                outbound.extend_from_slice(cleaned.as_bytes());
             }
         }
         _ => {}
@@ -3467,6 +3474,30 @@ mod tests {
         );
         assert_eq!(preedit, None);
         assert_eq!(outbound, "สวัสดี".as_bytes());
+    }
+
+    #[test]
+    fn terminal_ime_strips_dictation_placeholder_glyph() {
+        let mut preedit = None;
+        let mut outbound = Vec::new();
+
+        handle_terminal_ime_event(
+            &egui::ImeEvent::Preedit {
+                text: "\u{FFFC}ทดสอบ".into(),
+                active_range_chars: Some(0..6),
+            },
+            &mut preedit,
+            &mut outbound,
+        );
+        assert_eq!(preedit.as_deref(), Some("ทดสอบ"));
+
+        handle_terminal_ime_event(
+            &egui::ImeEvent::Commit("\u{FFFC}เสร็จแล้ว\n".into()),
+            &mut preedit,
+            &mut outbound,
+        );
+        assert_eq!(preedit, None);
+        assert_eq!(outbound, "เสร็จแล้ว\r".as_bytes());
     }
 
     #[test]

@@ -16,8 +16,13 @@ fn load_app_icon() -> Option<eframe::egui::IconData> {
 }
 
 fn main() -> eframe::Result {
+    let (initial_w, initial_h) = repodeck::state::StateStore::open_default()
+        .ok()
+        .and_then(|s| s.get_settings().ok())
+        .and_then(|s| s.window_width.zip(s.window_height))
+        .unwrap_or((1280.0, 800.0));
     let mut viewport = eframe::egui::ViewportBuilder::default()
-        .with_inner_size([1280.0, 800.0])
+        .with_inner_size([initial_w, initial_h])
         .with_min_inner_size([900.0, 600.0])
         .with_transparent(true)
         .with_title("RepoDeck");

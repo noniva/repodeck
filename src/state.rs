@@ -141,6 +141,10 @@ pub struct AppSettings {
     pub light_animations: GlowAnimationMode,
     pub preview_word_wrap: bool,
     pub terminal_expanded: bool,
+    pub sidebar_width: Option<f32>,
+    pub terminal_width: Option<f32>,
+    pub window_width: Option<f32>,
+    pub window_height: Option<f32>,
 }
 
 impl Default for AppSettings {
@@ -154,6 +158,10 @@ impl Default for AppSettings {
             light_animations: GlowAnimationMode::Eco,
             preview_word_wrap: true,
             terminal_expanded: false,
+            sidebar_width: None,
+            terminal_width: None,
+            window_width: None,
+            window_height: None,
         }
     }
 }
@@ -441,6 +449,34 @@ impl StateStore {
                 "terminal_expanded" => {
                     settings.terminal_expanded = val == "1" || val.eq_ignore_ascii_case("true");
                 }
+                "sidebar_width" => {
+                    settings.sidebar_width = val
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .map(|v| v.clamp(120.0, 900.0));
+                }
+                "terminal_width" => {
+                    settings.terminal_width = val
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .map(|v| v.clamp(240.0, 3000.0));
+                }
+                "window_width" => {
+                    settings.window_width = val
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .map(|v| v.clamp(900.0, 6000.0));
+                }
+                "window_height" => {
+                    settings.window_height = val
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .map(|v| v.clamp(600.0, 4000.0));
+                }
                 _ => {}
             }
         }
@@ -472,6 +508,23 @@ impl StateStore {
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 params![key, value],
             )?;
+        }
+        for (key, value) in [
+            ("sidebar_width", settings.sidebar_width),
+            ("terminal_width", settings.terminal_width),
+            ("window_width", settings.window_width),
+            ("window_height", settings.window_height),
+        ] {
+            if let Some(v) = value {
+                self.conn.execute(
+                    "INSERT INTO settings (key, value) VALUES (?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    params![key, format!("{v:.1}")],
+                )?;
+            } else {
+                self.conn
+                    .execute("DELETE FROM settings WHERE key = ?1", params![key])?;
+            }
         }
         Ok(())
     }
@@ -602,16 +655,28 @@ mod tests {
             light_animations: GlowAnimationMode::Off,
             preview_word_wrap: false,
             terminal_expanded: true,
+            sidebar_width: Some(312.5),
+            terminal_width: Some(520.0),
+            window_width: Some(1440.0),
+            window_height: Some(900.0),
         };
         store.save_settings(&settings).unwrap();
         assert_eq!(store.get_settings().unwrap(), settings);
 
         settings.terminal_expanded = false;
         settings.light_animations = GlowAnimationMode::Full;
+        settings.sidebar_width = None;
+        settings.terminal_width = None;
+        settings.window_width = None;
+        settings.window_height = None;
         store.save_settings(&settings).unwrap();
         let reloaded = store.get_settings().unwrap();
         assert!(!reloaded.terminal_expanded);
         assert_eq!(reloaded.light_animations, GlowAnimationMode::Full);
+        assert_eq!(reloaded.sidebar_width, None);
+        assert_eq!(reloaded.terminal_width, None);
+        assert_eq!(reloaded.window_width, None);
+        assert_eq!(reloaded.window_height, None);
         assert_eq!(GlowAnimationMode::from_db("0"), GlowAnimationMode::Off);
         assert_eq!(GlowAnimationMode::from_db("1"), GlowAnimationMode::Full);
         assert_eq!(GlowAnimationMode::from_db("eco"), GlowAnimationMode::Eco);

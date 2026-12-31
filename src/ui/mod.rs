@@ -3,6 +3,7 @@ pub mod explorer_pane;
 pub mod history_pane;
 pub mod i18n;
 pub mod icons;
+pub mod macos_ime;
 pub mod sidebar;
 pub mod theme;
 pub mod workbench;
@@ -108,6 +109,8 @@ pub struct RepoDeckApp {
     preview_docked_in_terminal: bool,
     docked_preview_active: bool,
     pre_expand_term_w: Option<f32>,
+    layout_dirty: bool,
+    last_layout_change: Option<Instant>,
     last_dock_status: DockStatus,
     dock_anim_step: usize,
     last_dock_anim_tick: Instant,
@@ -121,6 +124,7 @@ impl RepoDeckApp {
         apply_theme_and_fonts(&cc.egui_ctx);
         let store = StateStore::open_default().expect("failed to initialize RepoDeck SQLite DB");
         let settings = store.get_settings().unwrap_or_default();
+        let pre_expand_term_w = settings.terminal_width;
         apply_glass_visuals(&cc.egui_ctx, settings.glass_opacity, settings.glass_gloss);
         let projects = store.list_projects().unwrap_or_default();
         let snapshot = store.load_session_snapshot().unwrap_or_default();
@@ -189,7 +193,9 @@ impl RepoDeckApp {
             tile_tree,
             preview_docked_in_terminal: false,
             docked_preview_active: false,
-            pre_expand_term_w: None,
+            pre_expand_term_w,
+            layout_dirty: false,
+            last_layout_change: None,
             last_dock_status: DockStatus::None,
             dock_anim_step: 0,
             last_dock_anim_tick: Instant::now(),
@@ -1015,6 +1021,9 @@ impl RepoDeckApp {
 
     fn poll_background(&mut self, ctx: &egui::Context) {
         self.terminals.poll_all();
+        if self.terminals.sessions.iter().any(|s| s.has_pending_resize()) {
+            ctx.request_repaint_after(Duration::from_millis(25));
+        }
         self.poll_video_frame(ctx);
         self.poll_pdf_frame(ctx);
         self.poll_history_rx();
@@ -1103,6 +1112,10 @@ impl eframe::App for RepoDeckApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.native_webview = None;
+        if self.layout_dirty {
+            let _ = self.store.save_settings(&self.settings);
+            self.layout_dirty = false;
+        }
         self.persist_session();
     }
 
@@ -1112,6 +1125,7 @@ impl eframe::App for RepoDeckApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        crate::ui::macos_ime::install(&ctx);
         self.web_preview.stage_rect = None;
         self.poll_background(&ctx);
 
@@ -1254,10 +1268,14 @@ impl eframe::App for RepoDeckApp {
                         {
                             self.preview_docked_in_terminal = false;
                             self.docked_preview_active = false;
-                            if self.settings.terminal_expanded {
-                                self.settings.terminal_expanded = false;
-                                let _ = self.store.save_settings(&self.settings);
-                            }
+                            self.settings.terminal_expanded = false;
+                            self.settings.sidebar_width = None;
+                            self.settings.terminal_width = None;
+                            self.settings.window_width = None;
+                            self.settings.window_height = None;
+                            self.layout_dirty = false;
+                            self.last_layout_change = None;
+                            let _ = self.store.save_settings(&self.settings);
                             self.pre_expand_term_w = None;
                             reset_window_layout(&ctx);
                         }
@@ -1555,8 +1573,8 @@ impl eframe::App for RepoDeckApp {
             });
 
         egui::Panel::left("sidebar_zone")
-            .default_size(240.0)
-            .min_size(120.0)
+            .default_size(self.settings.sidebar_width.unwrap_or(SIDEBAR_DEFAULT_W))
+            .min_size(SIDEBAR_MIN_W)
             .resizable(true)
             .show_separator_line(false)
             .frame(
@@ -1846,7 +1864,7 @@ impl eframe::App for RepoDeckApp {
             egui::Id::new("terminal_panel"),
         )
         .map(|s| s.outer_rect.width())
-        .unwrap_or(TERMINAL_DEFAULT_W)
+        .unwrap_or_else(|| self.settings.terminal_width.unwrap_or(TERMINAL_DEFAULT_W))
         .max(TERMINAL_MIN_W);
         if visible_active.is_some() {
             if self.settings.terminal_expanded {
@@ -2009,6 +2027,9 @@ impl eframe::App for RepoDeckApp {
                     self.settings.terminal_expanded = false;
                     let _ = self.store.save_settings(&self.settings);
                 }
+                self.settings.terminal_width = Some(new_term_w.clamp(TERMINAL_MIN_W, 3000.0));
+                self.layout_dirty = true;
+                self.last_layout_change = Some(Instant::now());
                 self.pre_expand_term_w = None;
                 self.preview_docked_in_terminal = false;
                 self.docked_preview_active = false;
@@ -2017,7 +2038,7 @@ impl eframe::App for RepoDeckApp {
         } else {
             if let Some(active_sid) = visible_active {
                 egui::Panel::right("terminal_panel")
-                    .default_size(TERMINAL_DEFAULT_W)
+                    .default_size(self.settings.terminal_width.unwrap_or(TERMINAL_DEFAULT_W))
                     .min_size(TERMINAL_MIN_W)
                     .resizable(true)
                     .show_separator_line(false)
@@ -2217,6 +2238,44 @@ impl eframe::App for RepoDeckApp {
             }
         }
         self.sync_web_preview(&ctx);
+        let live_sidebar_w = egui::containers::panel::PanelState::load(
+            &ctx,
+            egui::Id::new("sidebar_zone"),
+        )
+        .map(|s| s.outer_rect.width());
+        let live_terminal_w = if !self.preview_docked_in_terminal && visible_active.is_some() {
+            egui::containers::panel::PanelState::load(&ctx, egui::Id::new("terminal_panel"))
+                .map(|s| s.outer_rect.width())
+        } else {
+            None
+        };
+        let is_fullscreen = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        let live_window_size = (!is_fullscreen).then_some((window_rect.width(), window_rect.height()));
+        if sync_resized_layout(
+            &mut self.settings,
+            live_sidebar_w,
+            live_terminal_w,
+            live_window_size,
+        ) {
+            self.layout_dirty = true;
+            self.last_layout_change = Some(Instant::now());
+        }
+        if self.layout_dirty {
+            if !ctx.input(|i| i.pointer.any_down())
+                && self
+                    .last_layout_change
+                    .is_some_and(|t| t.elapsed() >= Duration::from_millis(350))
+            {
+                let _ = self.store.save_settings(&self.settings);
+                self.layout_dirty = false;
+                self.last_layout_change = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(400));
+            }
+        }
+        let ime_active = ctx.output(|o| o.ime.is_some());
+        crate::ui::macos_ime::set_ime_active(ime_active);
+        crate::ui::macos_ime::clear_pending_text();
     }
 }
 
@@ -2276,10 +2335,52 @@ fn recover_swallowed_paste(events: &mut Vec<egui::Event>, st: &mut PasteKeyState
 }
 
 /// Restore default window size (centered) and default panel widths.
+const SIDEBAR_MIN_W: f32 = 120.0;
+const SIDEBAR_DEFAULT_W: f32 = 240.0;
+const WINDOW_DEFAULT_W: f32 = 1280.0;
+const WINDOW_DEFAULT_H: f32 = 800.0;
 const PREVIEW_COLLAPSE_W: f32 = 280.0;
 const PREVIEW_EXPAND_W: f32 = 310.0;
 const TERMINAL_MIN_W: f32 = 240.0;
 const TERMINAL_DEFAULT_W: f32 = 396.0;
+
+fn sync_resized_layout(
+    settings: &mut AppSettings,
+    sidebar_w: Option<f32>,
+    terminal_w: Option<f32>,
+    window_size: Option<(f32, f32)>,
+) -> bool {
+    let mut changed = false;
+    if let Some(w) = sidebar_w {
+        let cur = settings.sidebar_width.unwrap_or(SIDEBAR_DEFAULT_W);
+        if w.is_finite() && w >= SIDEBAR_MIN_W && (w - cur).abs() >= 0.5 {
+            settings.sidebar_width = Some(w.clamp(SIDEBAR_MIN_W, 900.0));
+            changed = true;
+        }
+    }
+    if let Some(w) = terminal_w {
+        let cur = settings.terminal_width.unwrap_or(TERMINAL_DEFAULT_W);
+        if w.is_finite() && w >= TERMINAL_MIN_W && (w - cur).abs() >= 0.5 {
+            settings.terminal_width = Some(w.clamp(TERMINAL_MIN_W, 3000.0));
+            changed = true;
+        }
+    }
+    if let Some((w, h)) = window_size {
+        let cur_w = settings.window_width.unwrap_or(WINDOW_DEFAULT_W);
+        let cur_h = settings.window_height.unwrap_or(WINDOW_DEFAULT_H);
+        if w.is_finite()
+            && h.is_finite()
+            && w >= 900.0
+            && h >= 600.0
+            && ((w - cur_w).abs() >= 0.5 || (h - cur_h).abs() >= 0.5)
+        {
+            settings.window_width = Some(w.clamp(900.0, 6000.0));
+            settings.window_height = Some(h.clamp(600.0, 4000.0));
+            changed = true;
+        }
+    }
+    changed
+}
 
 #[derive(Default)]
 struct WorkbenchOutcome {
@@ -2414,6 +2515,20 @@ impl RepoDeckApp {
                                 }
                             }
                         });
+
+                        if !showing_docked_preview
+                            && tab_bar_icon_button(
+                                ui,
+                                Icon::Refresh,
+                                tr(self.settings.locale, TextKey::RefreshTerminal),
+                            )
+                            .clicked()
+                        {
+                            if let Some(sess) = self.terminals.get_mut(active_sid) {
+                                sess.force_redraw();
+                                ctx.request_repaint_after(Duration::from_millis(65));
+                            }
+                        }
 
                         if !docked_preview {
                             if tab_bar_icon_button(
@@ -3948,5 +4063,49 @@ mod tests {
             PREVIEW_COLLAPSE_W,
             PREVIEW_EXPAND_W
         ));
+    }
+
+    #[test]
+    fn sync_resized_layout_tracks_changes_and_preserves_hidden_terminal_width() {
+        let mut settings = AppSettings::default();
+        assert!(!sync_resized_layout(
+            &mut settings,
+            Some(SIDEBAR_DEFAULT_W),
+            Some(TERMINAL_DEFAULT_W),
+            Some((WINDOW_DEFAULT_W, WINDOW_DEFAULT_H)),
+        ));
+        assert_eq!(settings.sidebar_width, None);
+        assert_eq!(settings.terminal_width, None);
+        assert_eq!(settings.window_width, None);
+        assert_eq!(settings.window_height, None);
+
+        assert!(sync_resized_layout(
+            &mut settings,
+            Some(300.0),
+            Some(480.0),
+            Some((1440.0, 900.0)),
+        ));
+        assert_eq!(settings.sidebar_width, Some(300.0));
+        assert_eq!(settings.terminal_width, Some(480.0));
+        assert_eq!(settings.window_width, Some(1440.0));
+        assert_eq!(settings.window_height, Some(900.0));
+
+        // Sub-pixel jitter must not mark dirty.
+        assert!(!sync_resized_layout(
+            &mut settings,
+            Some(300.3),
+            Some(480.2),
+            Some((1440.4, 899.7)),
+        ));
+
+        // Hidden/docked terminal must preserve saved terminal_width.
+        assert!(sync_resized_layout(
+            &mut settings,
+            Some(320.0),
+            None,
+            Some((1440.0, 900.0)),
+        ));
+        assert_eq!(settings.sidebar_width, Some(320.0));
+        assert_eq!(settings.terminal_width, Some(480.0));
     }
 }
